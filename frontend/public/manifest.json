@@ -1,0 +1,18 @@
+{
+  "name": "财务分析 · Finance Analyzer",
+  "short_name": "财务分析",
+  "description": "上传支付宝账单，AI 自动分析消费结构",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b0d12",
+  "theme_color": "#0b0d12",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
