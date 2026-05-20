@@ -16,6 +16,17 @@ from sqlalchemy.orm import Session
 
 from app.models.db_models import BillRecordORM
 
+# 单进程内的月份列表缓存。写操作（import/delete）递增版本号令缓存失效。
+# 多进程部署下各进程有独立缓存，版本号不同步，但 list_months 只读且最终一致，可接受。
+_months_cache: list[dict] | None = None
+_months_write_version: int = 0
+_months_cached_version: int = -1
+
+
+def _invalidate_months_cache() -> None:
+    global _months_write_version
+    _months_write_version += 1
+
 
 def _parse_time(value) -> datetime | None:
     if value is None:
@@ -168,17 +179,24 @@ def import_records(session: Session, records: Iterable[dict]) -> dict:
             if inserted:
                 session.commit()
 
+    if inserted:
+        _invalidate_months_cache()
     return {"inserted": inserted, "skipped": skipped, "months": sorted(touched_months)}
 
 
 def list_months(session: Session) -> list[dict]:
-    """列出所有有数据的月份及条数,按月份倒序。"""
+    """列出所有有数据的月份及条数,按月份倒序。结果缓存于内存,写操作后自动失效。"""
+    global _months_cache, _months_cached_version
+    if _months_cache is not None and _months_cached_version == _months_write_version:
+        return _months_cache
     rows = session.execute(
         select(BillRecordORM.month, func.count(BillRecordORM.id))
         .group_by(BillRecordORM.month)
         .order_by(BillRecordORM.month.desc())
     ).all()
-    return [{"month": m, "count": c} for m, c in rows]
+    _months_cache = [{"month": m, "count": c} for m, c in rows]
+    _months_cached_version = _months_write_version
+    return _months_cache
 
 
 def query_by_month(
@@ -207,4 +225,5 @@ def count_by_month(session: Session, month: str) -> int:
 def delete_month(session: Session, month: str) -> int:
     result = session.execute(delete(BillRecordORM).where(BillRecordORM.month == month))
     session.commit()
+    _invalidate_months_cache()
     return result.rowcount or 0

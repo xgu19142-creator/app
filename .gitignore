@@ -24,3 +24,9 @@ Thumbs.db
 # 用户数据 / 临时上传
 uploads/
 *.csv
+
+# SQLite 持久化数据
+backend/data/
+
+# 日志
+*.log

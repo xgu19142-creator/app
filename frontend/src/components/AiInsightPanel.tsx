@@ -16,32 +16,43 @@ interface Props {
   previousMonthRecords?: BillRecord[];
   budget: string;
   onBudgetChange: (v: string) => void;
+  month: string | null;
 }
 
-export default function AiInsightPanel({ records, previousMonthRecords, budget, onBudgetChange }: Props) {
+const _cacheKey = (m: string) => `ai_insight_${m}`;
+
+export default function AiInsightPanel({ records, previousMonthRecords, budget, onBudgetChange, month }: Props) {
   const [loading, setLoading] = useState(false);
   const [insights, setInsights] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // marked → DOMPurify：每次 insights 变化时重新渲染
   const safeHtml = useMemo(
     () => (insights ? DOMPurify.sanitize(marked.parse(insights) as string, PURIFY_CONFIG) : ""),
     [insights],
   );
 
-  // 切换账单或卸载时中断未完成的流
+  // 卸载时中断流
   useEffect(() => {
     return () => abortRef.current?.abort();
   }, []);
 
+  // 切月份：中断流 + 从本地缓存加载该月结果
   useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;
-    setInsights("");
     setError(null);
     setLoading(false);
-  }, [records]);
+    if (!month) {
+      setInsights("");
+      return;
+    }
+    try {
+      setInsights(localStorage.getItem(_cacheKey(month)) ?? "");
+    } catch {
+      setInsights("");
+    }
+  }, [month]);
 
   async function handleAnalyze() {
     abortRef.current?.abort();
@@ -52,19 +63,27 @@ export default function AiInsightPanel({ records, previousMonthRecords, budget, 
     setError(null);
     setInsights("");
 
+    let collected = "";
     try {
       const budgetNum = budget !== "" ? parseFloat(budget) : NaN;
       const budgetValue = isFinite(budgetNum) && budgetNum > 0 ? budgetNum : undefined;
       await streamAiInsights(
         records,
         {
-          onDelta: (t) => setInsights((prev) => prev + t),
+          onDelta: (t) => {
+            collected += t;
+            setInsights((prev) => prev + t);
+          },
           onError: (msg) => setError(msg),
           signal: ctrl.signal,
         },
         budgetValue,
         previousMonthRecords,
       );
+      // 流结束后持久化到 localStorage，下次切回该月免重新调用
+      if (month && collected) {
+        try { localStorage.setItem(_cacheKey(month), collected); } catch { /* ignore quota */ }
+      }
     } catch (e: unknown) {
       if ((e as { name?: string }).name === "AbortError") return;
       setError(e instanceof Error ? e.message : "AI 分析失败");

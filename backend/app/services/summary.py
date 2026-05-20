@@ -28,7 +28,6 @@ def compute_summary(
     record_count = 0
 
     for r in records:
-        record_count += 1
         amt = float(r.get("amount") or 0)
         kind = r.get("income_or_expense")
         cat = _cat(r)
@@ -39,6 +38,7 @@ def compute_summary(
             by_category[cat] = by_category.get(cat, 0.0) + amt
         elif kind == "收入":
             income += amt
+        record_count += 1
         ts = r.get("transaction_time")
         if ts:
             dates.append(str(ts)[:10])

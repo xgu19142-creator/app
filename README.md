@@ -12,15 +12,21 @@ app开发/
 │   ├── main.py                 # 应用入口，CORS 配置，路由注册
 │   ├── requirements.txt
 │   ├── .env.example            # 环境变量模板（ALIYUN_API_KEY 等）
+│   ├── data/                   # SQLite 数据文件（gitignore，不入仓）
 │   └── app/
+│       ├── db.py               # SQLAlchemy engine + Session
+│       ├── rate_limit.py       # slowapi 共享 limiter
 │       ├── routers/
 │       │   ├── health.py       # GET  /api/health
-│       │   ├── bills.py        # POST /api/bills/upload|parse
-│       │   └── analysis.py     # POST /api/analysis/summary|ai-insights
+│       │   ├── bills.py        # 上传/入库/月份/查询
+│       │   └── analysis.py     # AI 洞察（SSE 流式）
 │       ├── services/
-│       │   └── csv_parser.py   # 支付宝 CSV 解析（GBK 编码，自动探测表头）
+│       │   ├── csv_parser.py     # 支付宝 CSV 解析（GBK 编码，自动探测表头）
+│       │   ├── wechat_parser.py  # 微信账单 XLSX 解析
+│       │   └── storage.py        # 持久化 CRUD（按 order_id 去重）
 │       └── models/
-│           └── bill.py         # Pydantic 数据模型
+│           ├── bill.py           # Pydantic 数据模型
+│           └── db_models.py      # SQLAlchemy ORM 模型
 │
 ├── frontend/                   # Next.js 15 前端
 │   ├── package.json
@@ -96,11 +102,11 @@ copy .env.example .env
 
 ```powershell
 cd frontend
-pnpm install            # 或 npm install
+npm install
 copy .env.local.example .env.local
 ```
 
-> 项目脚手架已经手工写好，**无需** `pnpm create next-app`。直接 install 依赖即可。
+> 项目脚手架已经手工写好，**无需** `npx create-next-app`。直接 install 依赖即可。
 
 ---
 
@@ -116,7 +122,7 @@ uvicorn main:app --reload --port 8000
 **终端 2 — 前端：**
 ```powershell
 cd frontend
-pnpm dev
+npm run dev
 ```
 访问 http://localhost:3000。
 
@@ -124,21 +130,23 @@ pnpm dev
 
 ## API 接口一览
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET  | `/api/health`              | 健康检查 |
-| POST | `/api/bills/upload`        | 上传 CSV，返回前5条预览 |
-| POST | `/api/bills/parse`         | 上传 CSV，返回全量解析数据 |
-| POST | `/api/analysis/summary`    | 统计收支汇总、分类汇总 |
-| POST | `/api/analysis/ai-insights`| 调用 AI 生成消费洞察 |
+| 方法   | 路径 | 说明 |
+|--------|---|---|
+| GET    | `/api/health`                  | 健康检查 |
+| POST   | `/api/bills/parse`             | 上传账单仅解析，不入库 |
+| POST   | `/api/bills/import`            | 上传账单 → 解析 → 入库（按 order_id 去重），返回 inserted/skipped/months |
+| GET    | `/api/bills/months`            | 列出库中所有月份及条数 |
+| GET    | `/api/bills/records?month=YYYY-MM` | 查询某月所有记录 |
+| DELETE | `/api/bills/month/{month}`     | 删除某月全部记录 |
+| POST   | `/api/analysis/ai-insights`    | AI 消费洞察（SSE 流式，支持 `previous_month_records` 环比） |
 
 ---
 
 ## 使用流程
 
 1. 打开支付宝 → 我的 → 账单 → 右上角 ⋯ → 开具交易流水证明 → 用于个人对账 → 下载 CSV
-2. 在 Web App 主页拖拽 CSV 上传
-3. 自动显示：收支汇总、分类饼图、每日趋势
+2. 在 Web App 主页拖拽 CSV 上传，自动入库（重复账单按订单号去重）
+3. 顶部选月份查看历史；勾选「对比上月」让 AI 做环比
 4. 填写本月预算（可选）→ 点「AI 分析」→ 大模型给出消费诊断
 
 ---
@@ -162,9 +170,9 @@ pnpm dev
 - [x] 收支汇总卡片 + 分类饼图 + 每日趋势图
 - [x] AI 洞察面板（接入 Qwen）
 - [x] PWA Manifest（可添加到手机主屏）
-- [ ] 流式输出 AI 洞察（SSE）
-- [ ] 月份对比（双月切换）
-- [ ] 数据持久化（SQLite / Supabase）
+- [x] 流式输出 AI 洞察（SSE）
+- [x] 数据持久化（SQLite，按 order_id 去重）
+- [x] 月份对比（双月切换 + 环比注入 AI 提示词）
 - [ ] 自定义分类规则编辑器
 - [ ] 预算超标推送（PWA Notifications）
 - [ ] 部署上线（Vercel + Fly.io）

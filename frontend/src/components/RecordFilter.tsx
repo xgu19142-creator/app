@@ -27,7 +27,7 @@ export default function RecordFilter({ records, filter, onFilterChange }: Props)
     return Array.from(cats).sort();
   }, [records]);
 
-  const isActive = filter.search || filter.direction !== "all" || filter.category;
+  const isActive = filter.search.trim() || filter.direction !== "all" || filter.category;
 
   return (
     <div className="flex flex-wrap gap-2 items-center">

@@ -1,7 +1,9 @@
+import asyncio
 import hashlib
 import json
 import logging
 import os
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -14,6 +16,9 @@ from app.models.bill import BillRecord
 from app.models.db_models import AiInsightCacheORM
 from app.rate_limit import limiter
 from app.services.summary import ANALYSIS_EXCLUDED, compute_summary
+
+# AI 缓存过期天数（0 表示永不过期）
+_AI_CACHE_TTL_DAYS = int(os.getenv("AI_CACHE_TTL_DAYS", "30"))
 
 logger = logging.getLogger(__name__)
 
@@ -28,31 +33,36 @@ router = APIRouter()
 
 # 模块级客户端缓存——复用连接池，避免每次请求重建
 _ai_client = None
+_ai_client_lock = asyncio.Lock()
 
 
-def _get_ai_client():
+async def _get_ai_client():
     global _ai_client
     if _ai_client is not None:
         return _ai_client
 
-    from openai import AsyncOpenAI
+    async with _ai_client_lock:
+        # 双重检查：拿到锁后另一个协程可能已经初始化完毕
+        if _ai_client is not None:
+            return _ai_client
 
-    api_key = (
-        os.getenv("AI_API_KEY")
-        or os.getenv("DEEPSEEK_API_KEY")
-        or os.getenv("ALIYUN_API_KEY")
-        or os.getenv("OPENAI_API_KEY")
-    )
-    if not api_key:
-        raise HTTPException(status_code=503, detail="未配置 AI API Key，请在 .env 中设置 AI_API_KEY")
+        from openai import AsyncOpenAI
 
-    import httpx as _httpx
-    _ai_client = AsyncOpenAI(
-        api_key=api_key,
-        base_url=os.getenv("AI_BASE_URL", "https://api.deepseek.com/v1"),
-        # connect/write 用短超时快速失败；read 给流式生成充足时间
-        timeout=_httpx.Timeout(connect=5.0, read=120.0, write=30.0, pool=5.0),
-    )
+        api_key = (
+            os.getenv("AI_API_KEY")
+            or os.getenv("DEEPSEEK_API_KEY")
+            or os.getenv("ALIYUN_API_KEY")
+            or os.getenv("OPENAI_API_KEY")
+        )
+        if not api_key:
+            raise HTTPException(status_code=503, detail="未配置 AI API Key，请在 .env 中设置 AI_API_KEY")
+
+        import httpx as _httpx
+        _ai_client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=os.getenv("AI_BASE_URL", "https://api.deepseek.com/v1"),
+            timeout=_httpx.Timeout(connect=5.0, read=120.0, write=30.0, pool=5.0),
+        )
     return _ai_client
 
 
@@ -280,8 +290,14 @@ async def ai_insights(
     key = _data_cache_key(model_name, req)
     prompt = _build_prompt(req)
 
-    # 命中缓存:作为一个 delta 推回去,前端 UI 不用区分
+    # 命中缓存（需检查 TTL）:作为一个 delta 推回去,前端 UI 不用区分
     cached = session.get(AiInsightCacheORM, key)
+    if cached is not None and _AI_CACHE_TTL_DAYS > 0:
+        age = datetime.now(UTC) - cached.created_at.replace(tzinfo=UTC)
+        if age > timedelta(days=_AI_CACHE_TTL_DAYS):
+            session.delete(cached)
+            session.commit()
+            cached = None
     if cached is not None:
         async def cached_stream():
             yield f"data: {json.dumps({'delta': cached.content, 'cached': True}, ensure_ascii=False)}\n\n"
@@ -296,7 +312,7 @@ async def ai_insights(
             },
         )
 
-    client = _get_ai_client()
+    client = await _get_ai_client()
     from openai import APIConnectionError, APIStatusError, APITimeoutError
 
     async def event_stream():

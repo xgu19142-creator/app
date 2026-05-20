@@ -29,6 +29,7 @@ import {
   listMonths,
   fetchRecordsByMonth,
   fetchSummaryByMonth,
+  deleteMonth,
   type MonthEntry,
   type ImportResult,
 } from "@/lib/api";
@@ -47,12 +48,13 @@ export default function Home() {
   const [previousRecords, setPreviousRecords] = useState<BillRecord[]>([]);
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastNotifyKeyRef = useRef<string>("");
 
   // P3-2: search/filter
   const [filter, setFilter] = useState<FilterState>(DEFAULT_FILTER);
 
-  // P3-4: custom category rules (rule version triggers re-apply)
-  const [rulesVersion, setRulesVersion] = useState(0);
+  // P3-4: custom category rules
+  const [rules, setRules] = useState(() => loadRules());
   const [rulesOpen, setRulesOpen] = useState(false);
 
   // P3-5: budget — lifted from AiInsightPanel for notification access
@@ -144,26 +146,25 @@ export default function Home() {
     return () => ctrl.abort();
   }, [compareEnabled, currentMonth]);
 
-  // P3-5: budget overage notification
+  // P3-5: budget overage notification（每个"月份+超支额"组合只通知一次）
   useEffect(() => {
-    if (!summary || !budget) return;
+    if (!summary || !budget || !currentMonth) return;
     const budgetNum = parseFloat(budget);
     if (!isFinite(budgetNum) || budgetNum <= 0) return;
     if (summary.total_expense > budgetNum) {
       const overage = (summary.total_expense - budgetNum).toFixed(0);
+      const key = `${currentMonth}|${budgetNum}|${overage}`;
+      if (lastNotifyKeyRef.current === key) return;
+      lastNotifyKeyRef.current = key;
       sendBudgetNotification(
         "⚠️ 本月支出已超预算",
         `已支出 ¥${summary.total_expense.toFixed(0)}，超出预算 ¥${overage}`,
       );
     }
-  }, [summary, budget]);
+  }, [summary, budget, currentMonth]);
 
   // P3-4 + P3-2: apply category rules then filter
-  const processedRecords = useMemo(() => {
-    const rules = loadRules();
-    return applyRules(records, rules);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [records, rulesVersion]);
+  const processedRecords = useMemo(() => applyRules(records, rules), [records, rules]);
 
   const filteredRecords = useMemo(() => {
     if (!filter.search && filter.direction === "all" && !filter.category) return processedRecords;
@@ -171,8 +172,8 @@ export default function Home() {
       if (filter.direction !== "all" && r.income_or_expense !== filter.direction) return false;
       const cat = r.ai_category || r.category || "";
       if (filter.category && cat !== filter.category) return false;
-      if (filter.search) {
-        const q = filter.search.toLowerCase();
+      if (filter.search.trim()) {
+        const q = filter.search.trim().toLowerCase();
         if (!(r.counterparty?.toLowerCase().includes(q) || r.product?.toLowerCase().includes(q)))
           return false;
       }
@@ -195,6 +196,44 @@ export default function Home() {
   // P3-3: print/PDF
   function handlePrint() {
     window.print();
+  }
+
+  async function handleDeleteMonth() {
+    if (!currentMonth) return;
+    if (!window.confirm(`确认删除 ${currentMonth} 的全部记录？此操作不可恢复。`)) return;
+    try {
+      await deleteMonth(currentMonth);
+      await refreshMonths();
+    } catch (e) {
+      alert(e instanceof Error ? e.message : "删除失败，请稍后重试");
+    }
+  }
+
+  function handleExportCsv() {
+    if (filteredRecords.length === 0) return;
+    const headers = ["交易时间", "收/支", "金额", "分类", "交易对方", "商品说明", "支付方式", "状态", "订单号", "备注"];
+    const rows = filteredRecords.map((r) => [
+      r.transaction_time ?? "",
+      r.income_or_expense ?? "",
+      r.amount ?? "",
+      r.ai_category || r.category || "",
+      r.counterparty ?? "",
+      r.product ?? "",
+      r.payment_method ?? "",
+      r.status ?? "",
+      r.order_id ?? "",
+      r.note ?? "",
+    ]);
+    const csv = [headers, ...rows]
+      .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(","))
+      .join("\n");
+    const blob = new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `账单_${currentMonth ?? "导出"}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   }
 
   const hasPrevMonthData = compareEnabled && previousRecords.length > 0;
@@ -225,6 +264,20 @@ export default function Home() {
               <path d="M4 6h16M4 12h10M4 18h7"/>
             </svg>
             分类规则
+          </button>
+
+          {/* 导出 CSV */}
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={filteredRecords.length === 0}
+            title={filteredRecords.length === 0 ? "暂无数据可导出" : `导出当前 ${filteredRecords.length} 条记录`}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card text-xs text-gray-600 dark:text-gray-400 hover:border-primary/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            导出 CSV
           </button>
 
           {/* P3-3: print/PDF */}
@@ -284,6 +337,17 @@ export default function Home() {
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            onClick={handleDeleteMonth}
+            disabled={!currentMonth}
+            title="删除当前月份全部记录"
+            className="p-1.5 rounded-lg border border-border bg-card text-gray-400 hover:text-red-400 hover:border-red-400/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/>
+            </svg>
+          </button>
           <label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400 cursor-pointer ml-auto">
             <input
               type="checkbox"
@@ -331,6 +395,7 @@ export default function Home() {
               previousMonthRecords={hasPrevMonthData ? previousRecords : undefined}
               budget={budget}
               onBudgetChange={setBudget}
+              month={currentMonth}
             />
           </section>
         </>
@@ -344,7 +409,7 @@ export default function Home() {
       <CategoryRulesModal
         open={rulesOpen}
         onClose={() => setRulesOpen(false)}
-        onRulesChange={() => setRulesVersion((v) => v + 1)}
+        onRulesChange={() => setRules(loadRules())}
       />
     </main>
   );

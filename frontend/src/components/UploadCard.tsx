@@ -32,11 +32,12 @@ export default function UploadCard({ onImported }: Props) {
       setLastStats({ inserted: result.inserted, skipped: result.skipped });
       onImported(result);
     } catch (e: unknown) {
-      // 出错时清空文件名,避免提示残留误导用户以为还在处理
       setFileName(null);
       setError(e instanceof Error ? e.message : "上传失败");
     } finally {
       setLoading(false);
+      // 清空 input value，确保选同一文件仍能触发 onChange
+      if (inputRef.current) inputRef.current.value = "";
     }
   }
 
@@ -49,6 +50,8 @@ export default function UploadCard({ onImported }: Props) {
 
   return (
     <div
+      role="button"
+      tabIndex={0}
       onDragOver={(e) => {
         e.preventDefault();
         setDragging(true);
@@ -56,6 +59,7 @@ export default function UploadCard({ onImported }: Props) {
       onDragLeave={() => setDragging(false)}
       onDrop={onDrop}
       onClick={() => inputRef.current?.click()}
+      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inputRef.current?.click(); } }}
       className={clsx(
         "rounded-2xl border-2 border-dashed p-8 text-center cursor-pointer transition-all",
         dragging

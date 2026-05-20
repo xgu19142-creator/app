@@ -1,15 +1,15 @@
 import io
 from typing import Any
 
-import numpy as np
 import pandas as pd
+
+from app.services._parser_utils import clean_nan, rename_columns, strip_string_columns, validate_and_parse_amount
 
 
 def _find_header_row(df_raw: pd.DataFrame) -> int:
     """微信账单前 16 行是元信息，表头行从含"交易时间"的行开始。"""
     for i in range(len(df_raw)):
-        row = df_raw.iloc[i].astype(str)
-        if any("交易时间" in str(c) for c in row.values):
+        if any("交易时间" in str(c) for c in df_raw.iloc[i].astype(str).values):
             return i
     raise ValueError("找不到微信账单表头行，请确认文件格式正确")
 
@@ -37,29 +37,18 @@ def parse_wechat_excel(file_bytes: bytes) -> list[dict[str, Any]]:
         "商户单号": "merchant_order_id",
         "备注": "note",
     }
-    df.rename(columns={k: v for k, v in column_map.items() if k in df.columns}, inplace=True)
-
-    for col in df.select_dtypes(include="object").columns:
-        df[col] = df[col].astype(str).str.strip()
+    rename_columns(df, column_map)
+    strip_string_columns(df)
 
     if "amount" in df.columns:
-        # 微信金额偶尔带 "¥" 前缀或千分位逗号，统一用正则去除所有非数值字符
+        # 微信金额偶尔带 "¥" 前缀或千分位逗号，去除所有非数值字符后再校验
         df["amount"] = df["amount"].astype(str).str.replace(r"[^\d.-]", "", regex=True)
-        parsed = pd.to_numeric(df["amount"], errors="coerce")
-        bad_mask = parsed.isna() & ~df["amount"].str.strip().isin(["", "nan", "None", "NaN"])
-        if bad_mask.any():
-            idx = int(bad_mask.idxmax())
-            sample = df.loc[idx, "amount"]
-            raise ValueError(
-                f"金额列存在无法解析的值（第 {idx + 1} 行，原始值: {sample!r}），"
-                "请确认文件未被修改"
-            )
-        df["amount"] = parsed.fillna(0.0)
+        validate_and_parse_amount(df)
 
-    # 微信"收/支"列：中性交易（充值/提现/转账等）记为 "/"，统一为"不计收支"
+    # 中性交易（充值/提现/转账等）记为 "/"，统一为"不计收支"
     if "income_or_expense" in df.columns:
         df["income_or_expense"] = df["income_or_expense"].replace({"/": "不计收支"})
 
-    df = df.replace({pd.NA: None, np.nan: None, "nan": None, "NaT": None, "": None, "/": None})
+    df = clean_nan(df, extra={pd.NA: None, "NaT": None, "/": None})
 
     return df.to_dict(orient="records")

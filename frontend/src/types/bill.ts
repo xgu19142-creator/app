@@ -1,16 +1,16 @@
 export interface BillRecord {
   transaction_time: string;
-  category: string;
-  counterparty: string;
-  product: string;
   income_or_expense: "收入" | "支出" | "不计收支";
   amount: number;
-  payment_method: string;
-  status: string;
-  order_id: string;
-  merchant_order_id?: string;
-  note?: string;
-  ai_category?: string;
+  category?: string | null;
+  counterparty?: string | null;
+  product?: string | null;
+  payment_method?: string | null;
+  status?: string | null;
+  order_id?: string | null;
+  merchant_order_id?: string | null;
+  note?: string | null;
+  ai_category?: string | null;
 }
 
 export interface BillSummary {
@@ -21,9 +21,4 @@ export interface BillSummary {
   by_category: Record<string, number>;
   date_range_start?: string;
   date_range_end?: string;
-}
-
-export interface AnalysisResponse {
-  summary: BillSummary;
-  ai_insights?: string;
 }
