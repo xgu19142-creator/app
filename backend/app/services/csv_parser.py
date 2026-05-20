@@ -13,11 +13,14 @@ def _find_header_row(content: str) -> int:
 
 
 def parse_alipay_csv(file_bytes: bytes) -> List[Dict[str, Any]]:
-    # 支付宝导出文件编码为 GBK
+    # 支付宝导出文件编码为 GBK；UTF-8 作为备选；两者都失败则拒绝，不用 errors="replace" 静默损坏数据
     try:
         content = file_bytes.decode("gbk")
     except UnicodeDecodeError:
-        content = file_bytes.decode("utf-8", errors="replace")
+        try:
+            content = file_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("文件编码无法识别（既非 GBK 也非 UTF-8），请在 Excel 中另存为 UTF-8 CSV 后重试")
 
     header_row = _find_header_row(content)
     lines = content.splitlines()
@@ -60,7 +63,17 @@ def parse_alipay_csv(file_bytes: bytes) -> List[Dict[str, Any]]:
         df[col] = df[col].astype(str).str.strip()
 
     if "amount" in df.columns:
-        df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
+        parsed = pd.to_numeric(df["amount"], errors="coerce")
+        # 非空且非 nan 字符串解析失败 → 说明格式异常，拒绝而不是静默置 0
+        bad_mask = parsed.isna() & ~df["amount"].astype(str).str.strip().isin(["", "nan", "None", "NaN"])
+        if bad_mask.any():
+            idx = int(bad_mask.idxmax())
+            sample = df.loc[idx, "amount"]
+            raise ValueError(
+                f"金额列存在无法解析的值（第 {idx + 1} 行，原始值: {sample!r}），"
+                "请确认文件未被修改"
+            )
+        df["amount"] = parsed.fillna(0.0)
 
     # NaN → None（否则 JSON 序列化会输出 NaN，浏览器 fetch 解析会失败）
     df = df.replace({np.nan: None, "nan": None, "": None})

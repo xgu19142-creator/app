@@ -1,11 +1,33 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException
+import logging
+import re
+from fastapi import APIRouter, UploadFile, File, HTTPException, Request, Depends
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.rate_limit import limiter
+from app.db import get_session
 from app.services.csv_parser import parse_alipay_csv
 from app.services.wechat_parser import parse_wechat_excel
+from app.services import storage
+from app.services.summary import compute_summary
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5MB,够装两年支付宝账单
 
-def _parse(filename: str, content: bytes):
+# YYYY-MM,月份 01-12;正则比手写校验更严更短
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def valid_month(month: str) -> str:
+    """FastAPI Depends:校验 month 参数格式,失败 400,通过返回原值。"""
+    if not _MONTH_RE.match(month or ""):
+        raise HTTPException(status_code=400, detail="month 参数格式应为 YYYY-MM")
+    return month
+
+
+def _dispatch_parser(filename: str, content: bytes):
     name = (filename or "").lower()
     if name.endswith(".csv"):
         return parse_alipay_csv(content)
@@ -14,14 +36,115 @@ def _parse(filename: str, content: bytes):
     raise HTTPException(status_code=400, detail="仅支持 CSV (支付宝) 或 XLSX (微信)")
 
 
-@router.post("/parse")
-async def parse_bill(file: UploadFile = File(...)):
-    content = await file.read()
+async def _read_and_parse(file: UploadFile) -> list[dict]:
+    """流式读取 → 大小校验 → 派发解析器。
+
+    在数据进内存之前就拒掉超大文件，防止恶意上传耗尽内存。
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(65536)  # 64 KB 一块
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"文件超过 {MAX_UPLOAD_BYTES // 1024 // 1024}MB 限制",
+            )
+        chunks.append(chunk)
+    content = b"".join(chunks)
     try:
-        records = _parse(file.filename, content)
+        return _dispatch_parser(file.filename, content)
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=422, detail=f"账单解析失败: {str(e)}")
+    except Exception:
+        logger.exception("解析账单失败 filename=%s size=%d", file.filename, len(content))
+        raise HTTPException(
+            status_code=422,
+            detail="账单格式无法识别,请确认是支付宝原始 CSV 或微信原始 XLSX(未修改过表头)",
+        )
 
-    return {"records": records}
+
+@router.post("/parse")
+@limiter.limit("20/minute")
+async def parse_bill(request: Request, file: UploadFile = File(...)):
+    """仅解析,不入库。用于即时预览。"""
+    return {"records": await _read_and_parse(file)}
+
+
+@router.post("/import")
+@limiter.limit("20/minute")
+async def import_bill(
+    request: Request,
+    file: UploadFile = File(...),
+    session: Session = Depends(get_session),
+):
+    """解析 + 入库一步到位。返回新增/跳过/影响月份。"""
+    records = await _read_and_parse(file)
+    try:
+        stats = storage.import_records(session, records)
+    except Exception:
+        logger.exception("入库失败 filename=%s", file.filename)
+        raise HTTPException(status_code=500, detail="入库失败,请稍后重试")
+
+    return {"records": records, **stats}
+
+
+@router.get("/months")
+@limiter.limit("60/minute")
+def list_months(request: Request, session: Session = Depends(get_session)):
+    return {"months": storage.list_months(session)}
+
+
+@router.get("/records")
+@limiter.limit("60/minute")
+def get_records_by_month(
+    request: Request,
+    month: str = Depends(valid_month),
+    limit: int | None = None,
+    offset: int = 0,
+    session: Session = Depends(get_session),
+):
+    """按月查记录。month 必填,格式 YYYY-MM。
+
+    可选 limit/offset 分页;不传 limit 时返回整月(向后兼容)。
+    """
+    if limit is not None and (limit < 1 or limit > 1000):
+        raise HTTPException(status_code=400, detail="limit 取值范围 1-1000")
+    if offset < 0:
+        raise HTTPException(status_code=400, detail="offset 不能为负")
+    records = storage.query_by_month(session, month, limit=limit, offset=offset)
+    payload = {"month": month, "records": records}
+    if limit is not None:
+        payload["total"] = storage.count_by_month(session, month)
+        payload["limit"] = limit
+        payload["offset"] = offset
+    return payload
+
+
+@router.get("/summary")
+@limiter.limit("60/minute")
+def get_summary_by_month(
+    request: Request,
+    month: str = Depends(valid_month),
+    session: Session = Depends(get_session),
+):
+    """按月聚合(权威 summary)。前端展示直接用这个,不再客户端重算。"""
+    records = storage.query_by_month(session, month)
+    return {"month": month, "summary": compute_summary(records)}
+
+
+class DeleteMonthResponse(BaseModel):
+    deleted: int
+
+
+@router.delete("/month/{month}", response_model=DeleteMonthResponse)
+@limiter.limit("10/minute")
+def delete_month_records(
+    request: Request,
+    month: str = Depends(valid_month),
+    session: Session = Depends(get_session),
+):
+    return {"deleted": storage.delete_month(session, month)}

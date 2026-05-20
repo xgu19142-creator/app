@@ -42,18 +42,22 @@ def parse_wechat_excel(file_bytes: bytes) -> List[Dict[str, Any]]:
         df[col] = df[col].astype(str).str.strip()
 
     if "amount" in df.columns:
-        # 微信金额偶尔带 "¥" 前缀
-        df["amount"] = (
-            df["amount"].str.replace("¥", "", regex=False).str.replace(",", "", regex=False)
-        )
-        df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
+        # 微信金额偶尔带 "¥" 前缀或千分位逗号，统一用正则去除所有非数值字符
+        df["amount"] = df["amount"].astype(str).str.replace(r"[^\d.-]", "", regex=True)
+        parsed = pd.to_numeric(df["amount"], errors="coerce")
+        bad_mask = parsed.isna() & ~df["amount"].str.strip().isin(["", "nan", "None", "NaN"])
+        if bad_mask.any():
+            idx = int(bad_mask.idxmax())
+            sample = df.loc[idx, "amount"]
+            raise ValueError(
+                f"金额列存在无法解析的值（第 {idx + 1} 行，原始值: {sample!r}），"
+                "请确认文件未被修改"
+            )
+        df["amount"] = parsed.fillna(0.0)
 
     # 微信"收/支"列：中性交易（充值/提现/转账等）记为 "/"，统一为"不计收支"
     if "income_or_expense" in df.columns:
         df["income_or_expense"] = df["income_or_expense"].replace({"/": "不计收支"})
-
-    # 标注来源，未来若需区分两个渠道用得上
-    df["source"] = "wechat"
 
     df = df.replace({pd.NA: None, np.nan: None, "nan": None, "NaT": None, "": None, "/": None})
 
