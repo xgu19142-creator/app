@@ -7,6 +7,8 @@ load_dotenv()
 import logging
 import os
 import sys
+import time
+import uuid
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 
@@ -14,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.db import init_db
 from app.rate_limit import limiter
@@ -29,6 +32,28 @@ logging.basicConfig(
         RotatingFileHandler("app.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"),
     ],
 )
+
+
+_req_log = logging.getLogger("app.request")
+
+
+class _RequestLogMiddleware(BaseHTTPMiddleware):
+    """每次 HTTP 请求记录 method / path / status / 耗时，并在响应头注入 X-Request-ID。"""
+
+    async def dispatch(self, request, call_next):
+        req_id = uuid.uuid4().hex[:8]
+        t0 = time.monotonic()
+        response = None
+        try:
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = req_id
+            return response
+        finally:
+            status = response.status_code if response else 500
+            ms = round((time.monotonic() - t0) * 1000)
+            # 健康检查轮询频繁，降到 DEBUG 避免淹没日志
+            level = logging.DEBUG if request.url.path == "/api/health" else logging.INFO
+            _req_log.log(level, "%s %s %d %dms rid=%s", request.method, request.url.path, status, ms, req_id)
 
 
 @asynccontextmanager
@@ -59,6 +84,8 @@ _DEFAULT_LAN_REGEX = (
     r"^http://(192\.168|10|172\.(1[6-9]|2\d|3[0-1]))(\.\d{1,3}){2}:3000$"
 )
 _lan_regex = os.getenv("CORS_LAN_REGEX", _DEFAULT_LAN_REGEX)
+
+app.add_middleware(_RequestLogMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
