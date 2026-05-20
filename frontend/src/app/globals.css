@@ -2,28 +2,43 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ── Theme tokens ──────────────────────────────────────────── */
 :root {
+  /* Light theme (default) — RGB channels for Tailwind opacity support */
+  --color-ink:    240 242 247;
+  --color-card:   255 255 255;
+  --color-border: 226 232 240;
+  color-scheme: light;
+}
+
+html.dark {
+  --color-ink:    11 13 18;
+  --color-card:   19 22 29;
+  --color-border: 31 35 48;
   color-scheme: dark;
 }
 
 html, body {
-  background-color: #0b0d12;
-  color: #e5e7eb;
+  background-color: rgb(var(--color-ink));
+  color: #111827;
   -webkit-font-smoothing: antialiased;
 }
 
-/* 滚动条样式 */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+html.dark body {
+  color: #e5e7eb;
 }
-::-webkit-scrollbar-track {
-  background: #0b0d12;
-}
-::-webkit-scrollbar-thumb {
-  background: #2a2f3b;
-  border-radius: 4px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: #3a4150;
+
+/* ── Scrollbar ─────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track  { background: rgb(var(--color-ink)); }
+::-webkit-scrollbar-thumb  { background: rgb(var(--color-border)); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #3a4150; }
+
+/* ── Print / PDF export ────────────────────────────────────── */
+@media print {
+  .no-print { display: none !important; }
+  html, body { background: white !important; color: black !important; font-size: 11pt; }
+  @page { size: A4; margin: 1.5cm; }
+  /* Force background colors through in print (charts need this) */
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }

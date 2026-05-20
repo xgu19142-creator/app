@@ -3,6 +3,7 @@
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend, CartesianGrid } from "recharts";
 import type { BillRecord } from "@/types/bill";
 import { useMemo } from "react";
+import { useTheme } from "./ThemeProvider";
 
 interface Props {
   records: BillRecord[];
@@ -16,7 +17,15 @@ interface DayPoint {
 }
 
 export default function MonthlyTrendChart({ records, loading }: Props) {
-  // records 已是单月数据,直接按"日"聚合即可
+  const { isDark } = useTheme();
+
+  const gridStroke    = isDark ? "#1f2330" : "#e2e8f0";
+  const axisStroke    = isDark ? "#6b7280" : "#94a3b8";
+  const tooltipBg     = isDark ? "#13161d" : "#ffffff";
+  const tooltipBorder = isDark ? "#1f2330" : "#e2e8f0";
+  const tooltipColor  = isDark ? "#e5e7eb" : "#111827";
+
+  // records 已是单月数据，直接按"日"聚合即可
   const data = useMemo<DayPoint[]>(() => {
     const map = new Map<string, DayPoint>();
     for (const r of records) {
@@ -35,7 +44,7 @@ export default function MonthlyTrendChart({ records, loading }: Props) {
 
   if (loading) {
     return (
-      <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-500">
+      <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-600 dark:text-gray-500">
         <span className="animate-pulse">加载中…</span>
       </div>
     );
@@ -43,7 +52,7 @@ export default function MonthlyTrendChart({ records, loading }: Props) {
 
   if (data.length === 0) {
     return (
-      <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-500">
+      <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-600 dark:text-gray-500">
         暂无趋势数据
       </div>
     );
@@ -55,14 +64,15 @@ export default function MonthlyTrendChart({ records, loading }: Props) {
       <div className="h-72">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={data}>
-            <CartesianGrid strokeDasharray="3 3" stroke="#1f2330" />
-            <XAxis dataKey="date" stroke="#6b7280" fontSize={11} />
-            <YAxis stroke="#6b7280" fontSize={11} />
+            <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
+            <XAxis dataKey="date" stroke={axisStroke} fontSize={11} />
+            <YAxis stroke={axisStroke} fontSize={11} />
             <Tooltip
               contentStyle={{
-                backgroundColor: "#13161d",
-                border: "1px solid #1f2330",
+                backgroundColor: tooltipBg,
+                border: `1px solid ${tooltipBorder}`,
                 borderRadius: "8px",
+                color: tooltipColor,
               }}
               formatter={(v: number) => `¥${v.toFixed(2)}`}
             />

@@ -2,28 +2,38 @@
 
 import { useRef, useState } from "react";
 import clsx from "clsx";
-import { parseBill } from "@/lib/api";
-import type { BillRecord } from "@/types/bill";
+import { importBill, type ImportResult } from "@/lib/api";
 
 interface Props {
-  onParsed: (records: BillRecord[]) => void;
+  onImported: (result: ImportResult) => void;
 }
 
-export default function UploadCard({ onParsed }: Props) {
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 与后端 bills.py 同步
+
+export default function UploadCard({ onImported }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
+  const [lastStats, setLastStats] = useState<{ inserted: number; skipped: number } | null>(null);
 
   async function handleFile(file: File) {
     setError(null);
+    setLastStats(null);
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError(`文件 ${(file.size / 1024 / 1024).toFixed(1)}MB,超过 5MB 限制`);
+      return;
+    }
     setLoading(true);
     setFileName(file.name);
     try {
-      const { records } = await parseBill(file);
-      onParsed(records);
+      const result = await importBill(file);
+      setLastStats({ inserted: result.inserted, skipped: result.skipped });
+      onImported(result);
     } catch (e: unknown) {
+      // 出错时清空文件名,避免提示残留误导用户以为还在处理
+      setFileName(null);
       setError(e instanceof Error ? e.message : "上传失败");
     } finally {
       setLoading(false);
@@ -66,11 +76,17 @@ export default function UploadCard({ onParsed }: Props) {
       <div className="flex flex-col items-center gap-2">
         <div className="text-4xl">📂</div>
         <p className="text-lg font-medium">
-          {loading ? "解析中..." : fileName ?? "拖拽账单文件到此处"}
+          {loading ? "解析并入库..." : fileName ?? "拖拽账单文件到此处"}
         </p>
-        <p className="text-sm text-gray-400">
-          支持支付宝 CSV / 微信 XLSX。如需合并两个平台，用 Excel 手工合并后再上传
+        <p className="text-sm text-gray-600 dark:text-gray-400">
+          支持支付宝 CSV / 微信 XLSX。重复账单自动按订单号去重
         </p>
+        {lastStats && !error && (
+          <p className="text-sm text-emerald-400 mt-2">
+            ✓ 新增 {lastStats.inserted} 条
+            {lastStats.skipped > 0 && `,跳过重复 ${lastStats.skipped} 条`}
+          </p>
+        )}
         {error && <p className="text-sm text-red-400 mt-2">{error}</p>}
       </div>
     </div>

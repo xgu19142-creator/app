@@ -2,6 +2,7 @@
 
 import { useMemo } from "react";
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, Legend } from "recharts";
+import { useTheme } from "./ThemeProvider";
 
 interface Props {
   data: Record<string, number>;
@@ -11,9 +12,15 @@ const COLORS = [
   "#6366f1", "#22d3ee", "#f59e0b", "#ec4899", "#10b981",
   "#a855f7", "#ef4444", "#84cc16", "#0ea5e9", "#f97316",
 ];
-const MAX_SLICES = 10; // 超出时尾部合并为"其他"，避免颜色循环造成视觉混淆
+const MAX_SLICES = 10;
 
 export default function CategoryPieChart({ data }: Props) {
+  const { isDark } = useTheme();
+
+  const tooltipBg     = isDark ? "#13161d" : "#ffffff";
+  const tooltipBorder = isDark ? "#1f2330" : "#e2e8f0";
+  const tooltipColor  = isDark ? "#e5e7eb" : "#111827";
+
   const { chartData, total } = useMemo(() => {
     const arr = Object.entries(data)
       .map(([name, value]) => ({ name, value }))
@@ -32,7 +39,7 @@ export default function CategoryPieChart({ data }: Props) {
 
   if (chartData.length === 0) {
     return (
-      <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-500">
+      <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-600 dark:text-gray-500">
         暂无支出数据
       </div>
     );
@@ -60,9 +67,10 @@ export default function CategoryPieChart({ data }: Props) {
             </Pie>
             <Tooltip
               contentStyle={{
-                backgroundColor: "#13161d",
-                border: "1px solid #1f2330",
+                backgroundColor: tooltipBg,
+                border: `1px solid ${tooltipBorder}`,
                 borderRadius: "8px",
+                color: tooltipColor,
               }}
               formatter={(v: number) => `¥${v.toFixed(2)} (${((v / total) * 100).toFixed(1)}%)`}
             />

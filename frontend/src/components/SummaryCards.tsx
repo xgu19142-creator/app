@@ -26,12 +26,12 @@ export default function SummaryCards({ summary }: Props) {
   return (
     <div className="space-y-3">
       {dateRange && (
-        <p className="text-xs text-gray-500">数据周期：{dateRange}</p>
+        <p className="text-xs text-gray-600 dark:text-gray-500">数据周期：{dateRange}</p>
       )}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {cards.map((c) => (
           <div key={c.label} className="rounded-xl bg-card border border-border p-5">
-            <div className="text-sm text-gray-400">{c.label}</div>
+            <div className="text-sm text-gray-600 dark:text-gray-400">{c.label}</div>
             <div className={`mt-2 text-2xl font-semibold ${c.color}`}>
               {c.isCount ? c.value : `¥${c.value.toFixed(2)}`}
             </div>
