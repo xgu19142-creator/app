@@ -1,0 +1,18 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = [
+    "B008",   # FastAPI Depends() 调用在参数默认值里是刻意的
+    "UP007",  # X | Y union syntax —— SQLAlchemy mapped_column 里 Optional 更清晰
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]              # assert 在测试里是 OK 的
+"app/routers/analysis.py" = ["E501"]  # AI prompt 中文字符串字面量不适合强制换行
+"test_ai.py" = ["E501"]           # 测试数据行故意内联，换行反而降低可读性
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]

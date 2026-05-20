@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """
 独立测试脚本：用真实支付宝账单 CSV 验证 AI 输出质量。
 不启动 FastAPI，直接复用 analysis.py 的 prompt 构造逻辑 + 调 DeepSeek。
@@ -5,6 +6,7 @@
 import os
 import sys
 from pathlib import Path
+
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent / ".env")
@@ -17,7 +19,6 @@ from app.routers.analysis import (
 )
 from app.services.csv_parser import parse_alipay_csv
 from app.services.wechat_parser import parse_wechat_excel
-
 
 BILLS_DIR = Path(__file__).parent.parent / "bills"
 ALIPAY_BILL = BILLS_DIR / "支付宝交易明细(20260419-20260519).csv"
@@ -133,12 +134,12 @@ def main():
 
     records = load_records()
 
-    print(f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     print(f"  模型: {model}")
     print(f"  端点: {base_url}")
-    print(f"  账单: 支付宝 + 微信合并")
+    print("  账单: 支付宝 + 微信合并")
     print(f"  数据: {len(records)} 笔交易")
-    print(f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+    print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
 
     prompt = build_prompt(records, budget=3000)
     print("【喂给模型的 Prompt】")

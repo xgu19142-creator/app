@@ -2,7 +2,6 @@ import hashlib
 import json
 import logging
 import os
-from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -10,11 +9,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.rate_limit import limiter
 from app.db import get_session
 from app.models.bill import BillRecord
 from app.models.db_models import AiInsightCacheORM
-from app.services.summary import compute_summary, ANALYSIS_EXCLUDED
+from app.rate_limit import limiter
+from app.services.summary import ANALYSIS_EXCLUDED, compute_summary
 
 logger = logging.getLogger(__name__)
 
@@ -62,18 +61,18 @@ _MAX_RECORDS_PER_REQ = 5000
 
 
 class AnalysisRequest(BaseModel):
-    records: List[BillRecord] = Field(..., max_length=_MAX_RECORDS_PER_REQ)
-    budget: Optional[float] = Field(default=None, ge=0, le=1_000_000)
-    previous_month_records: Optional[List[BillRecord]] = Field(
+    records: list[BillRecord] = Field(..., max_length=_MAX_RECORDS_PER_REQ)
+    budget: float | None = Field(default=None, ge=0, le=1_000_000)
+    previous_month_records: list[BillRecord] | None = Field(
         default=None, max_length=_MAX_RECORDS_PER_REQ
     )
 
 
-def _to_dicts(records: List[BillRecord]) -> List[dict]:
+def _to_dicts(records: list[BillRecord]) -> list[dict]:
     return [r.model_dump(mode="json") for r in records]
 
 
-def _enrich_for_prompt(records: List[dict]) -> dict:
+def _enrich_for_prompt(records: list[dict]) -> dict:
     expenses = [r for r in records if r.get("income_or_expense") == "支出"]
     days = {str(r["transaction_time"])[:10] for r in expenses if r.get("transaction_time")}
     n_days = len(days) or 1
@@ -94,7 +93,7 @@ def _enrich_for_prompt(records: List[dict]) -> dict:
 
 
 def _top_transactions_by_category(
-    records: List[dict], top_categories: int = 5, per_category: int = 3
+    records: list[dict], top_categories: int = 5, per_category: int = 3
 ) -> dict:
     by_cat: dict = {}
     for r in records:
@@ -119,7 +118,7 @@ def _top_transactions_by_category(
     }
 
 
-def _filter_for_analysis(records: List[dict]) -> List[dict]:
+def _filter_for_analysis(records: list[dict]) -> list[dict]:
     return [
         r for r in records
         if (r.get("category") or r.get("ai_category") or "") not in ANALYSIS_EXCLUDED
@@ -298,7 +297,7 @@ async def ai_insights(
         )
 
     client = _get_ai_client()
-    from openai import APITimeoutError, APIConnectionError, APIStatusError
+    from openai import APIConnectionError, APIStatusError, APITimeoutError
 
     async def event_stream():
         collected: list[str] = []

@@ -1,16 +1,18 @@
 """ORM 模型。单表存所有账单记录,带月份/订单号索引方便按月查 + 去重。"""
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from sqlalchemy import String, Float, DateTime, Index, Text, text
+from datetime import UTC, datetime
+
+from sqlalchemy import DateTime, Float, Index, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 
 def _utcnow() -> datetime:
     # Python 3.12+ deprecate 了 datetime.utcnow,改用 timezone-aware now()
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
-from app.db import Base
+
+from app.db import Base  # noqa: E402
 
 
 class BillRecordORM(Base):
@@ -49,7 +51,9 @@ class BillRecordORM(Base):
 
     def to_dict(self) -> dict:
         return {
-            "transaction_time": self.transaction_time.isoformat() if self.transaction_time else None,
+            "transaction_time": (
+                self.transaction_time.isoformat() if self.transaction_time else None
+            ),
             "income_or_expense": self.income_or_expense,
             "amount": self.amount,
             "category": self.category,
@@ -65,7 +69,7 @@ class BillRecordORM(Base):
 
 
 class AiInsightCacheORM(Base):
-    """AI 洞察结果缓存。key 由 (model, user_ctx, records, budget, prev_month) 数据层 SHA-256 决定。"""
+    """AI 洞察结果缓存。key 由数据层 SHA-256 决定（model/user_ctx/records/budget/prev_month）。"""
     __tablename__ = "ai_insight_cache"
 
     cache_key: Mapped[str] = mapped_column(String(64), primary_key=True)

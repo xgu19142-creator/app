@@ -19,7 +19,7 @@ def health_check(request: Request, session: Session = Depends(get_session)):
     try:
         # 查 bill_records 表而非 SELECT 1：若表不存在（迁移未跑）也能感知
         session.execute(text("SELECT COUNT(*) FROM bill_records"))
-    except Exception:
+    except Exception as exc:
         logger.exception("健康检查 DB 探测失败")
-        raise HTTPException(status_code=503, detail="数据库不可用")
+        raise HTTPException(status_code=503, detail="数据库不可用") from exc
     return {"status": "ok", "version": request.app.version}

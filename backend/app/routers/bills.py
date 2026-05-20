@@ -1,15 +1,16 @@
 import logging
 import re
-from fastapi import APIRouter, UploadFile, File, HTTPException, Request, Depends
+
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.rate_limit import limiter
 from app.db import get_session
-from app.services.csv_parser import parse_alipay_csv
-from app.services.wechat_parser import parse_wechat_excel
+from app.rate_limit import limiter
 from app.services import storage
+from app.services.csv_parser import parse_alipay_csv
 from app.services.summary import compute_summary
+from app.services.wechat_parser import parse_wechat_excel
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -59,12 +60,12 @@ async def _read_and_parse(file: UploadFile) -> list[dict]:
         return _dispatch_parser(file.filename, content)
     except HTTPException:
         raise
-    except Exception:
+    except Exception as exc:
         logger.exception("解析账单失败 filename=%s size=%d", file.filename, len(content))
         raise HTTPException(
             status_code=422,
             detail="账单格式无法识别,请确认是支付宝原始 CSV 或微信原始 XLSX(未修改过表头)",
-        )
+        ) from exc
 
 
 @router.post("/parse")
@@ -85,9 +86,9 @@ async def import_bill(
     records = await _read_and_parse(file)
     try:
         stats = storage.import_records(session, records)
-    except Exception:
+    except Exception as exc:
         logger.exception("入库失败 filename=%s", file.filename)
-        raise HTTPException(status_code=500, detail="入库失败,请稍后重试")
+        raise HTTPException(status_code=500, detail="入库失败,请稍后重试") from exc
 
     return {"records": records, **stats}
 

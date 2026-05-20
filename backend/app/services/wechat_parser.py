@@ -1,7 +1,8 @@
-import pandas as pd
-import numpy as np
 import io
-from typing import List, Dict, Any
+from typing import Any
+
+import numpy as np
+import pandas as pd
 
 
 def _find_header_row(df_raw: pd.DataFrame) -> int:
@@ -13,7 +14,7 @@ def _find_header_row(df_raw: pd.DataFrame) -> int:
     raise ValueError("找不到微信账单表头行，请确认文件格式正确")
 
 
-def parse_wechat_excel(file_bytes: bytes) -> List[Dict[str, Any]]:
+def parse_wechat_excel(file_bytes: bytes) -> list[dict[str, Any]]:
     buf = io.BytesIO(file_bytes)
     df_raw = pd.read_excel(buf, header=None, dtype=str)
     header_row = _find_header_row(df_raw)

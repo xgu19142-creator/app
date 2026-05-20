@@ -1,7 +1,8 @@
-import pandas as pd
-import numpy as np
 import io
-from typing import List, Dict, Any
+from typing import Any
+
+import numpy as np
+import pandas as pd
 
 
 # 支付宝CSV前几行是说明文字，实际表头从第几行开始需要动态探测
@@ -12,15 +13,17 @@ def _find_header_row(content: str) -> int:
     raise ValueError("找不到支付宝CSV表头行，请确认文件格式正确")
 
 
-def parse_alipay_csv(file_bytes: bytes) -> List[Dict[str, Any]]:
+def parse_alipay_csv(file_bytes: bytes) -> list[dict[str, Any]]:
     # 支付宝导出文件编码为 GBK；UTF-8 作为备选；两者都失败则拒绝，不用 errors="replace" 静默损坏数据
     try:
         content = file_bytes.decode("gbk")
     except UnicodeDecodeError:
         try:
             content = file_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            raise ValueError("文件编码无法识别（既非 GBK 也非 UTF-8），请在 Excel 中另存为 UTF-8 CSV 后重试")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "文件编码无法识别（既非 GBK 也非 UTF-8），请在 Excel 中另存为 UTF-8 CSV 后重试"
+            ) from exc
 
     header_row = _find_header_row(content)
     lines = content.splitlines()
@@ -65,7 +68,8 @@ def parse_alipay_csv(file_bytes: bytes) -> List[Dict[str, Any]]:
     if "amount" in df.columns:
         parsed = pd.to_numeric(df["amount"], errors="coerce")
         # 非空且非 nan 字符串解析失败 → 说明格式异常，拒绝而不是静默置 0
-        bad_mask = parsed.isna() & ~df["amount"].astype(str).str.strip().isin(["", "nan", "None", "NaN"])
+        clean = df["amount"].astype(str).str.strip()
+        bad_mask = parsed.isna() & ~clean.isin(["", "nan", "None", "NaN"])
         if bad_mask.any():
             idx = int(bad_mask.idxmax())
             sample = df.loc[idx, "amount"]
