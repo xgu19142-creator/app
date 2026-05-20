@@ -1,10 +1,16 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import rehypeSanitize from "rehype-sanitize";
+import { useEffect, useMemo, useRef, useState } from "react";
+import DOMPurify from "dompurify";
+import { marked } from "marked";
 import { streamAiInsights } from "@/lib/api";
 import type { BillRecord } from "@/types/bill";
+
+// 允许的 HTML 标签子集：AI 输出只需要基础排版
+const PURIFY_CONFIG = {
+  ALLOWED_TAGS: ["p", "strong", "em", "ul", "ol", "li", "br", "h1", "h2", "h3"],
+  ALLOWED_ATTR: [],
+};
 
 interface Props {
   records: BillRecord[];
@@ -17,6 +23,12 @@ export default function AiInsightPanel({ records, previousMonthRecords }: Props)
   const [insights, setInsights] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  // marked → DOMPurify：每次 insights 变化时重新渲染，避免在 render 里重复执行
+  const safeHtml = useMemo(
+    () => (insights ? DOMPurify.sanitize(marked.parse(insights) as string, PURIFY_CONFIG) : ""),
+    [insights],
+  );
 
   // 切换账单或卸载时,中断未完成的流,避免旧 token 覆盖新状态
   useEffect(() => {
@@ -103,7 +115,8 @@ export default function AiInsightPanel({ records, previousMonthRecords }: Props)
 
       {(insights || loading) && (
         <div className="text-sm leading-relaxed text-gray-200 [&_strong]:text-gray-100 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:mb-1 [&_p]:mb-3 [&_h1]:text-base [&_h1]:font-semibold [&_h2]:text-base [&_h2]:font-semibold [&_h3]:text-sm [&_h3]:font-semibold">
-          <ReactMarkdown rehypePlugins={[rehypeSanitize]}>{insights}</ReactMarkdown>
+          {/* eslint-disable-next-line react/no-danger */}
+          <div dangerouslySetInnerHTML={{ __html: safeHtml }} />
           {loading && <span className="inline-block w-2 h-4 ml-0.5 bg-primary/70 animate-pulse align-middle" />}
         </div>
       )}

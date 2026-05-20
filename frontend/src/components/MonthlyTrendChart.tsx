@@ -2,10 +2,11 @@
 
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend, CartesianGrid } from "recharts";
 import type { BillRecord } from "@/types/bill";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 
 interface Props {
   records: BillRecord[];
+  loading?: boolean;
 }
 
 interface DayPoint {
@@ -14,25 +15,11 @@ interface DayPoint {
   expense: number;
 }
 
-export default function MonthlyTrendChart({ records }: Props) {
-  const months = useMemo(() => {
-    const set = new Set<string>();
-    for (const r of records) {
-      if (r.transaction_time) set.add(r.transaction_time.slice(0, 7));
-    }
-    return Array.from(set).sort();
-  }, [records]);
-
-  const [selectedMonth, setSelectedMonth] = useState<string>("all");
-
+export default function MonthlyTrendChart({ records, loading }: Props) {
+  // records 已是单月数据,直接按"日"聚合即可
   const data = useMemo<DayPoint[]>(() => {
-    const filtered =
-      selectedMonth === "all"
-        ? records
-        : records.filter((r) => r.transaction_time?.startsWith(selectedMonth));
-
     const map = new Map<string, DayPoint>();
-    for (const r of filtered) {
+    for (const r of records) {
       if (!r.transaction_time) continue;
       const day = r.transaction_time.slice(0, 10);
       const point = map.get(day) ?? { date: day, income: 0, expense: 0 };
@@ -44,7 +31,15 @@ export default function MonthlyTrendChart({ records }: Props) {
     return Array.from(map.values())
       .sort((a, b) => a.date.localeCompare(b.date))
       .map((p) => ({ ...p, income: +p.income.toFixed(2), expense: +p.expense.toFixed(2) }));
-  }, [records, selectedMonth]);
+  }, [records]);
+
+  if (loading) {
+    return (
+      <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-500">
+        <span className="animate-pulse">加载中…</span>
+      </div>
+    );
+  }
 
   if (data.length === 0) {
     return (
@@ -56,21 +51,7 @@ export default function MonthlyTrendChart({ records }: Props) {
 
   return (
     <div className="rounded-xl bg-card border border-border p-5">
-      <div className="flex items-center justify-between mb-4 gap-2 flex-wrap">
-        <h3 className="text-base font-medium">每日收支趋势</h3>
-        {months.length > 1 && (
-          <select
-            value={selectedMonth}
-            onChange={(e) => setSelectedMonth(e.target.value)}
-            className="text-xs px-2 py-1 rounded-lg bg-ink border border-border text-gray-300 focus:border-primary focus:outline-none"
-          >
-            <option value="all">全部月份</option>
-            {months.map((m) => (
-              <option key={m} value={m}>{m}</option>
-            ))}
-          </select>
-        )}
-      </div>
+      <h3 className="text-base font-medium mb-4">每日收支趋势</h3>
       <div className="h-72">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={data}>

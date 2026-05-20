@@ -1,5 +1,6 @@
 "use client";
 
+import { useMemo } from "react";
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, Legend } from "recharts";
 
 interface Props {
@@ -10,9 +11,24 @@ const COLORS = [
   "#6366f1", "#22d3ee", "#f59e0b", "#ec4899", "#10b981",
   "#a855f7", "#ef4444", "#84cc16", "#0ea5e9", "#f97316",
 ];
+const MAX_SLICES = 10; // 超出时尾部合并为"其他"，避免颜色循环造成视觉混淆
 
 export default function CategoryPieChart({ data }: Props) {
-  const chartData = Object.entries(data).map(([name, value]) => ({ name, value }));
+  const { chartData, total } = useMemo(() => {
+    const arr = Object.entries(data)
+      .map(([name, value]) => ({ name, value }))
+      .sort((a, b) => b.value - a.value);
+    const sum = arr.reduce((s, d) => s + d.value, 0) || 1;
+
+    if (arr.length <= MAX_SLICES) return { chartData: arr, total: sum };
+
+    const top = arr.slice(0, MAX_SLICES - 1);
+    const otherValue = arr.slice(MAX_SLICES - 1).reduce((s, d) => s + d.value, 0);
+    return {
+      chartData: [...top, { name: "其他", value: Math.round(otherValue * 100) / 100 }],
+      total: sum,
+    };
+  }, [data]);
 
   if (chartData.length === 0) {
     return (
@@ -48,7 +64,7 @@ export default function CategoryPieChart({ data }: Props) {
                 border: "1px solid #1f2330",
                 borderRadius: "8px",
               }}
-              formatter={(v: number) => `¥${v.toFixed(2)}`}
+              formatter={(v: number) => `¥${v.toFixed(2)} (${((v / total) * 100).toFixed(1)}%)`}
             />
             <Legend wrapperStyle={{ fontSize: "12px" }} />
           </PieChart>

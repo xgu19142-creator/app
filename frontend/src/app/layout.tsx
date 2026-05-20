@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import SWRegistrar from "@/components/SWRegistrar";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -16,7 +17,6 @@ export const viewport: Viewport = {
   themeColor: "#0b0d12",
   width: "device-width",
   initialScale: 1,
-  maximumScale: 1,
 };
 
 export default function RootLayout({
@@ -24,7 +24,10 @@ export default function RootLayout({
 }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="zh-CN">
-      <body className="min-h-screen font-sans">{children}</body>
+      <body className="min-h-screen font-sans">
+        <SWRegistrar />
+        {children}
+      </body>
     </html>
   );
 }
