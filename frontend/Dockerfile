@@ -10,11 +10,8 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-# BACKEND_URL 在构建时注入到 next.config.mjs 的 rewrites()
-# docker-compose 通过 build.args 传入服务名；单机部署保持默认
-ARG BACKEND_URL=http://localhost:8000
-ENV BACKEND_URL=$BACKEND_URL
-
+# BACKEND_URL 由运行时环境变量注入（Railway env vars / docker-compose environment）
+# next.config.mjs 的 rewrites() 在服务启动时读取，不需要构建期烘入
 RUN npm run build
 
 # ── Stage 3: 最小运行镜像 ─────────────────────────────────────────────────────

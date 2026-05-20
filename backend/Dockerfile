@@ -13,5 +13,5 @@ RUN mkdir -p data
 
 EXPOSE 8000
 
-# 生产模式：关闭 --reload，worker 数量按需调整
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Railway 通过 $PORT 动态分配端口；本地 Docker 默认 8000
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]

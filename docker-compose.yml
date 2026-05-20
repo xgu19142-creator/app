@@ -20,9 +20,9 @@ services:
   frontend:
     build:
       context: ./frontend
-      args:
-        # 容器内 Next.js server → backend 服务（Docker 内部网络）
-        BACKEND_URL: http://backend:8000
+    environment:
+      # 容器内 Next.js server → backend 服务（Docker 内部网络）
+      BACKEND_URL: http://backend:8000
     ports:
       - "3000:3000"
     depends_on:
