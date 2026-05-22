@@ -3,18 +3,20 @@ import hashlib
 import json
 import logging
 import os
+import re
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.db import get_session
-from app.models.bill import BillRecord
-from app.models.db_models import AiInsightCacheORM
+from app.dependencies import get_current_user
+from app.models.db_models import AiInsightCacheORM, UserORM
 from app.rate_limit import limiter
+from app.services import storage
 from app.services.summary import ANALYSIS_EXCLUDED, compute_summary
 
 # AI 缓存过期天数（0 表示永不过期）
@@ -29,6 +31,8 @@ _DEFAULT_USER_CONTEXT = "中国大学生,主要收入是父母生活费 + 偶尔
 # 200 条 ≈ 200 * (prompt + content) ≈ <5MB,本地 SQLite 完全够用
 _AI_CACHE_MAX_ROWS = int(os.getenv("AI_CACHE_MAX_ROWS", "200"))
 
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
 router = APIRouter()
 
 # 模块级客户端缓存——复用连接池，避免每次请求重建
@@ -42,7 +46,6 @@ async def _get_ai_client():
         return _ai_client
 
     async with _ai_client_lock:
-        # 双重检查：拿到锁后另一个协程可能已经初始化完毕
         if _ai_client is not None:
             return _ai_client
 
@@ -66,20 +69,17 @@ async def _get_ai_client():
     return _ai_client
 
 
-# 单月账单一般 < 1000 条,5000 已经是双月余量;再大就是异常调用,拒掉防 token 爆表
-_MAX_RECORDS_PER_REQ = 5000
-
-
 class AnalysisRequest(BaseModel):
-    records: list[BillRecord] = Field(..., max_length=_MAX_RECORDS_PER_REQ)
+    month: str
     budget: float | None = Field(default=None, ge=0, le=1_000_000)
-    previous_month_records: list[BillRecord] | None = Field(
-        default=None, max_length=_MAX_RECORDS_PER_REQ
-    )
+    previous_month: str | None = None
 
-
-def _to_dicts(records: list[BillRecord]) -> list[dict]:
-    return [r.model_dump(mode="json") for r in records]
+    @field_validator("month", "previous_month", mode="before")
+    @classmethod
+    def _check_month(cls, v):
+        if v is not None and not _MONTH_RE.match(str(v)):
+            raise ValueError("月份格式应为 YYYY-MM")
+        return v
 
 
 def _enrich_for_prompt(records: list[dict]) -> dict:
@@ -135,12 +135,13 @@ def _filter_for_analysis(records: list[dict]) -> list[dict]:
     ]
 
 
-def _build_prompt(req: AnalysisRequest) -> str:
-    all_records = _to_dicts(req.records)
-    full_summary = compute_summary(all_records)
-
-    # 只分析非排除类别的记录
-    analysis_records = _filter_for_analysis(all_records)
+def _build_prompt(
+    records: list[dict],
+    budget: float | None,
+    prev_records: list[dict] | None,
+) -> str:
+    full_summary = compute_summary(records)
+    analysis_records = _filter_for_analysis(records)
     summary = compute_summary(analysis_records)
     extra = _enrich_for_prompt(analysis_records)
     top_txns = _top_transactions_by_category(analysis_records)
@@ -183,13 +184,13 @@ def _build_prompt(req: AnalysisRequest) -> str:
             desc = " - ".join(filter(None, [it["counterparty"], it["product"]])) or "无描述"
             lines.append(f"    · {it['amount']} 元 | {desc}")
 
-    if req.budget:
-        used_pct = round(full_summary["total_expense"] / req.budget * 100, 1) if req.budget > 0 else 0
-        lines += ["", f"【预算】{req.budget} 元，已用 {used_pct}%（按账单总支出计）"]
+    if budget:
+        used_pct = round(full_summary["total_expense"] / budget * 100, 1) if budget > 0 else 0
+        lines += ["", f"【预算】{budget} 元，已用 {used_pct}%（按账单总支出计）"]
 
-    if req.previous_month_records:
-        prev_all = compute_summary(_to_dicts(req.previous_month_records))
-        prev = compute_summary(_filter_for_analysis(_to_dicts(req.previous_month_records)))
+    if prev_records:
+        prev_all = compute_summary(prev_records)
+        prev = compute_summary(_filter_for_analysis(prev_records))
         if prev["total_expense"] > 0:
             delta = (summary["total_expense"] - prev["total_expense"]) / prev["total_expense"] * 100
             sign = "+" if delta >= 0 else ""
@@ -210,59 +211,53 @@ def _build_prompt(req: AnalysisRequest) -> str:
     return "\n".join(lines)
 
 
-def _trim_ai_cache(session: Session) -> None:
-    """超出 _AI_CACHE_MAX_ROWS 时,按 created_at 删除最老的几行。
+def _trim_ai_cache(session: Session, user_id: int) -> None:
+    """当前用户 AI 缓存超出上限时，按 created_at 删除最老的条目。
 
-    出错只 log 不抛——清理失败不应该影响主流程返回的洞察。
+    按用户计数，避免多用户场景下 A 的写入触发 B 的缓存被清理。
+    出错只 log 不抛——清理失败不影响主流程。
     """
     try:
         total = session.execute(
             select(func.count(AiInsightCacheORM.cache_key))
+            .where(AiInsightCacheORM.user_id == user_id)
         ).scalar_one()
         if total <= _AI_CACHE_MAX_ROWS:
             return
         excess = total - _AI_CACHE_MAX_ROWS
-        # 找出最老的 excess 个 key,一次性删除
-        oldest = session.execute(
+        # 子查询直接删除，不用先 SELECT 再 DELETE
+        oldest_subq = (
             select(AiInsightCacheORM.cache_key)
+            .where(AiInsightCacheORM.user_id == user_id)
             .order_by(AiInsightCacheORM.created_at.asc())
             .limit(excess)
-        ).scalars().all()
-        if oldest:
-            session.execute(
-                delete(AiInsightCacheORM).where(AiInsightCacheORM.cache_key.in_(oldest))
-            )
-            session.commit()
+            .scalar_subquery()
+        )
+        session.execute(
+            delete(AiInsightCacheORM).where(AiInsightCacheORM.cache_key.in_(oldest_subq))
+        )
+        session.commit()
     except Exception:
-        logger.exception("AI 缓存清理失败")
+        logger.exception("AI 缓存清理失败 user_id=%d", user_id)
         session.rollback()
 
 
-def _data_cache_key(model: str, req: AnalysisRequest) -> str:
-    """Cache key derived from input data, not the rendered prompt.
-
-    Prompt wording tweaks (copy changes, new instructions) won't bust the
-    cache; only actual data changes (different records, budget, prev month,
-    model, or user context) will.
-    """
-    def _fp(r: BillRecord) -> list:
-        d = r.model_dump(mode="json")
-        return [
-            str(d.get("transaction_time") or "")[:10],
-            str(d.get("amount") or ""),
-            d.get("income_or_expense") or "",
-            d.get("category") or d.get("ai_category") or "",
-            d.get("counterparty") or "",
-            d.get("product") or "",
-        ]
-
+def _data_cache_key(
+    model: str,
+    month: str,
+    budget: float | None,
+    previous_month: str | None,
+    user_ctx: str,
+    user_id: int,
+) -> str:
     payload = json.dumps(
         {
             "model": model,
-            "user_ctx": os.getenv("AI_USER_CONTEXT", _DEFAULT_USER_CONTEXT).strip(),
-            "records": sorted(_fp(r) for r in req.records),
-            "budget": req.budget,
-            "prev": sorted(_fp(r) for r in req.previous_month_records) if req.previous_month_records else [],
+            "user_ctx": user_ctx,
+            "month": month,
+            "budget": budget,
+            "previous_month": previous_month,
+            "user_id": user_id,
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -271,26 +266,18 @@ def _data_cache_key(model: str, req: AnalysisRequest) -> str:
 
 
 @router.post("/ai-insights")
-@limiter.limit("5/minute")
+@limiter.limit("10/minute")
 async def ai_insights(
     request: Request,
     req: AnalysisRequest,
     session: Session = Depends(get_session),
+    current_user: UserORM = Depends(get_current_user),
 ):
-    """SSE 流式返回 AI 洞察。
-
-    数据格式遵循 Server-Sent Events:
-      data: {"delta": "片段"}\\n\\n        # 增量 token
-      data: {"done": true}\\n\\n            # 正常结束
-      data: {"error": "原因"}\\n\\n         # 错误结束
-
-    缓存:相同数据输入(records/budget/prev_month/model/user_ctx)直接返回历史回复，prompt 措辞改动不影响命中。
-    """
     model_name = os.getenv("AI_MODEL", "deepseek-chat")
-    key = _data_cache_key(model_name, req)
-    prompt = _build_prompt(req)
+    user_ctx = os.getenv("AI_USER_CONTEXT", _DEFAULT_USER_CONTEXT).strip()
+    key = _data_cache_key(model_name, req.month, req.budget, req.previous_month, user_ctx, current_user.id)
 
-    # 命中缓存（需检查 TTL）:作为一个 delta 推回去,前端 UI 不用区分
+    # 命中缓存（需检查 TTL）
     cached = session.get(AiInsightCacheORM, key)
     if cached is not None and _AI_CACHE_TTL_DAYS > 0:
         age = datetime.now(UTC) - cached.created_at.replace(tzinfo=UTC)
@@ -312,6 +299,13 @@ async def ai_insights(
             },
         )
 
+    records = storage.query_by_month(session, req.month, current_user.id)
+    if not records:
+        raise HTTPException(status_code=404, detail=f"月份 {req.month} 无账单数据")
+
+    prev_records = storage.query_by_month(session, req.previous_month, current_user.id) if req.previous_month else None
+
+    prompt = _build_prompt(records, req.budget, prev_records)
     client = await _get_ai_client()
     from openai import APIConnectionError, APIStatusError, APITimeoutError
 
@@ -344,16 +338,16 @@ async def ai_insights(
             logger.exception("AI 调用未知异常")
             yield f"data: {json.dumps({'error': 'AI 调用失败'}, ensure_ascii=False)}\n\n"
         finally:
-            # 只有完整成功才落缓存;失败/中断不污染缓存
             if completed and collected:
                 content = "".join(collected).strip()
                 if content:
                     try:
                         session.merge(AiInsightCacheORM(
-                            cache_key=key, model=model_name, content=content
+                            cache_key=key, model=model_name, content=content,
+                            month=req.month, user_id=current_user.id,
                         ))
                         session.commit()
-                        _trim_ai_cache(session)
+                        _trim_ai_cache(session, current_user.id)
                     except Exception:
                         logger.exception("AI 洞察缓存写入失败 key=%s", key[:8])
                         session.rollback()

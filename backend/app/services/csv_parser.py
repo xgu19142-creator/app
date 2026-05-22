@@ -3,7 +3,7 @@ from typing import Any
 
 import pandas as pd
 
-from app.services._parser_utils import clean_nan, rename_columns, strip_string_columns, validate_and_parse_amount
+from app.services._parser_utils import clean_nan, infer_category, rename_columns, strip_string_columns, validate_and_parse_amount
 
 
 def _find_header_row(content: str) -> int:
@@ -66,9 +66,15 @@ def parse_alipay_csv(file_bytes: bytes) -> list[dict[str, Any]]:
     df = clean_nan(df)
     records = df.to_dict(orient="records")
 
-    # 亲情卡：支付宝把它归到"亲友代付"，实际是自己的消费，改分类避免噪声
     for r in records:
-        if r.get("category") == "亲友代付" and "亲情卡" in (r.get("product") or ""):
+        cat = r.get("category")
+        # 亲情卡：支付宝把它归到"亲友代付"，实际是自己的消费
+        if cat == "亲友代付" and "亲情卡" in (r.get("product") or ""):
             r["category"] = "亲情卡消费"
+        # category 为 null 时用关键字兜底推断
+        elif cat is None:
+            inferred = infer_category(r.get("counterparty"), r.get("product"))
+            if inferred:
+                r["category"] = inferred
 
     return records

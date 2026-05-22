@@ -3,7 +3,7 @@ from typing import Any
 
 import pandas as pd
 
-from app.services._parser_utils import clean_nan, rename_columns, strip_string_columns, validate_and_parse_amount
+from app.services._parser_utils import clean_nan, infer_category, rename_columns, strip_string_columns, validate_and_parse_amount
 
 
 def _find_header_row(df_raw: pd.DataFrame) -> int:
@@ -51,4 +51,14 @@ def parse_wechat_excel(file_bytes: bytes) -> list[dict[str, Any]]:
 
     df = clean_nan(df, extra={pd.NA: None, "NaT": None, "/": None})
 
-    return df.to_dict(orient="records")
+    records = df.to_dict(orient="records")
+
+    # 微信"商户消费"是宽泛兜底分类，用关键字细分；其他 category 为 null 的也尝试推断
+    for r in records:
+        cat = r.get("category")
+        if cat == "商户消费" or cat is None:
+            inferred = infer_category(r.get("counterparty"), r.get("product"))
+            if inferred:
+                r["category"] = inferred
+
+    return records

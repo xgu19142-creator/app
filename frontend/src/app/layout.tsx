@@ -7,6 +7,13 @@ export const metadata: Metadata = {
   title: "财务分析 · Finance Analyzer",
   description: "上传支付宝账单，AI 自动分析消费结构",
   manifest: "/manifest.json",
+  icons: {
+    apple: "/apple-touch-icon.png",
+    icon: [
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
