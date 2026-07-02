@@ -3,8 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
-import { streamAiInsights } from "@/lib/api";
-import type { BillRecord } from "@/types/bill";
+import { getAuthUsername, streamAiInsights } from "@/lib/api";
 
 const PURIFY_CONFIG = {
   ALLOWED_TAGS: ["p", "strong", "em", "ul", "ol", "li", "br", "h1", "h2", "h3"],
@@ -12,16 +11,19 @@ const PURIFY_CONFIG = {
 };
 
 interface Props {
-  records: BillRecord[];
-  previousMonthRecords?: BillRecord[];
+  month: string | null;
+  previousMonth?: string;
   budget: string;
   onBudgetChange: (v: string) => void;
-  month: string | null;
+  onUnauthorized?: () => void;
 }
 
-const _cacheKey = (m: string) => `ai_insight_${m}`;
+export const aiInsightCacheKey = (m: string) => {
+  const user = getAuthUsername() ?? "default";
+  return `ai_insight_${user}_${m}`;
+};
 
-export default function AiInsightPanel({ records, previousMonthRecords, budget, onBudgetChange, month }: Props) {
+export default function AiInsightPanel({ month, previousMonth, budget, onBudgetChange, onUnauthorized }: Props) {
   const [loading, setLoading] = useState(false);
   const [insights, setInsights] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
@@ -48,13 +50,14 @@ export default function AiInsightPanel({ records, previousMonthRecords, budget, 
       return;
     }
     try {
-      setInsights(localStorage.getItem(_cacheKey(month)) ?? "");
+      setInsights(localStorage.getItem(aiInsightCacheKey(month)) ?? "");
     } catch {
       setInsights("");
     }
   }, [month]);
 
   async function handleAnalyze() {
+    if (!month) return;
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -68,7 +71,7 @@ export default function AiInsightPanel({ records, previousMonthRecords, budget, 
       const budgetNum = budget !== "" ? parseFloat(budget) : NaN;
       const budgetValue = isFinite(budgetNum) && budgetNum > 0 ? budgetNum : undefined;
       await streamAiInsights(
-        records,
+        month,
         {
           onDelta: (t) => {
             collected += t;
@@ -78,14 +81,14 @@ export default function AiInsightPanel({ records, previousMonthRecords, budget, 
           signal: ctrl.signal,
         },
         budgetValue,
-        previousMonthRecords,
+        previousMonth,
       );
-      // 流结束后持久化到 localStorage，下次切回该月免重新调用
-      if (month && collected) {
-        try { localStorage.setItem(_cacheKey(month), collected); } catch { /* ignore quota */ }
+      if (collected) {
+        try { localStorage.setItem(aiInsightCacheKey(month), collected); } catch { /* ignore quota */ }
       }
     } catch (e: unknown) {
       if ((e as { name?: string }).name === "AbortError") return;
+      if (e instanceof Error && e.message === "UNAUTHORIZED") { onUnauthorized?.(); return; }
       setError(e instanceof Error ? e.message : "AI 分析失败");
     } finally {
       if (abortRef.current === ctrl) {
@@ -109,9 +112,9 @@ export default function AiInsightPanel({ records, previousMonthRecords, budget, 
           />
           <button
             onClick={handleAnalyze}
-            disabled={loading || records.length === 0}
+            disabled={loading || !month}
             title={
-              records.length === 0
+              !month
                 ? "请先上传账单"
                 : loading
                 ? "正在分析中"

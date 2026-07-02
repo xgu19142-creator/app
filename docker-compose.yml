@@ -20,8 +20,10 @@ services:
   frontend:
     build:
       context: ./frontend
+      args:
+        # 构建期烘入 rewrite 目标，让 Next.js standalone 转发到正确的后端容器
+        BACKEND_URL: http://backend:8000
     environment:
-      # 容器内 Next.js server → backend 服务（Docker 内部网络）
       BACKEND_URL: http://backend:8000
     ports:
       - "3000:3000"

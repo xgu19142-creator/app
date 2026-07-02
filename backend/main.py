@@ -10,7 +10,6 @@ import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
-from logging.handlers import RotatingFileHandler
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,16 +20,18 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.db import init_db
 from app.rate_limit import limiter
 from app.routers import analysis, bills, health
+from app.routers import auth
 
-# 日志:错误细节落 app.log + stderr;前端只看脱敏文案
+# 云部署只输出 stdout（平台负责收集）；本地开发可设 LOG_FILE=app.log 同时落文件
 _log_level = os.getenv("LOG_LEVEL", "INFO").upper()
+_handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
+if _log_file := os.getenv("LOG_FILE"):
+    from logging.handlers import RotatingFileHandler
+    _handlers.append(RotatingFileHandler(_log_file, maxBytes=2_000_000, backupCount=3, encoding="utf-8"))
 logging.basicConfig(
     level=_log_level,
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stderr),
-        RotatingFileHandler("app.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"),
-    ],
+    handlers=_handlers,
 )
 
 
@@ -58,7 +59,12 @@ class _RequestLogMiddleware(BaseHTTPMiddleware):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # 启动时建表(幂等)。放在 lifespan 里方便单测注入 in-memory engine。
+    _secret = os.getenv("SECRET_KEY", "")
+    if not _secret or _secret.startswith("CHANGE_ME"):
+        raise RuntimeError(
+            "SECRET_KEY 未设置或使用了默认占位符，请在 .env / Secret 中配置随机密钥。"
+            " 生成命令: python -c \"import secrets; print(secrets.token_hex(32))\""
+        )
     init_db()
     yield
 
@@ -73,17 +79,19 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# 本地开发默认允许，生产环境通过 FRONTEND_URL 环境变量注入 Vercel 地址
+# 生产部署：FRONTEND_URL 设为前端公网域名（如 https://xxx.cloud.sealos.io）
+# 多个域名用逗号分隔：FRONTEND_URL=https://a.com,https://b.com
 _origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
-_frontend_url = os.getenv("FRONTEND_URL", "")
-if _frontend_url:
-    _origins.append(_frontend_url.rstrip("/"))
+for _url in os.getenv("FRONTEND_URL", "").split(","):
+    if _url := _url.strip().rstrip("/"):
+        _origins.append(_url)
 
-# 默认放行常见私有网段(RFC1918)。校园网/公司网段不同时通过 CORS_LAN_REGEX 覆盖
+# CORS_ORIGIN_REGEX 可用于通配：如 Sealos 的 *.cloud.sealos.io
+# 默认同时放行常见私有网段(RFC1918)，方便局域网访问
 _DEFAULT_LAN_REGEX = (
     r"^http://(192\.168|10|172\.(1[6-9]|2\d|3[0-1]))(\.\d{1,3}){2}:3000$"
 )
-_lan_regex = os.getenv("CORS_LAN_REGEX", _DEFAULT_LAN_REGEX)
+_lan_regex = os.getenv("CORS_ORIGIN_REGEX", _DEFAULT_LAN_REGEX)
 
 app.add_middleware(_RequestLogMiddleware)
 
@@ -97,5 +105,6 @@ app.add_middleware(
 )
 
 app.include_router(health.router, prefix="/api", tags=["health"])
+app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
 app.include_router(bills.router, prefix="/api/bills", tags=["bills"])
 app.include_router(analysis.router, prefix="/api/analysis", tags=["analysis"])

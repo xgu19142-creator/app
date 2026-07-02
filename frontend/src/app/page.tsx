@@ -4,10 +4,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import UploadCard from "@/components/UploadCard";
 import SummaryCards from "@/components/SummaryCards";
-import AiInsightPanel from "@/components/AiInsightPanel";
+import AiInsightPanel, { aiInsightCacheKey } from "@/components/AiInsightPanel";
 import ThemeToggle from "@/components/ThemeToggle";
 import RecordFilter, { DEFAULT_FILTER, type FilterState } from "@/components/RecordFilter";
 import CategoryRulesModal from "@/components/CategoryRulesModal";
+import RecordTable from "@/components/RecordTable";
+import AuthModal from "@/components/AuthModal";
 
 // Recharts is large + client-only — split into separate chunks
 const ChartFallback = () => (
@@ -30,6 +32,9 @@ import {
   fetchRecordsByMonth,
   fetchSummaryByMonth,
   deleteMonth,
+  getAuthToken,
+  getAuthUsername,
+  logout,
   type MonthEntry,
   type ImportResult,
 } from "@/lib/api";
@@ -39,6 +44,9 @@ import { sendBudgetNotification } from "@/lib/notifications";
 import type { BillRecord, BillSummary } from "@/types/bill";
 
 export default function Home() {
+  const [authenticated, setAuthenticated] = useState<boolean>(() => !!getAuthToken());
+  const [authUsername, setAuthUsername] = useState<string>(() => getAuthUsername() ?? "");
+
   const [records, setRecords] = useState<BillRecord[]>([]);
   const [recordsLoading, setRecordsLoading] = useState(false);
   const [summary, setSummary] = useState<BillSummary | null>(null);
@@ -50,6 +58,22 @@ export default function Home() {
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNotifyKeyRef = useRef<string>("");
 
+  // 统一处理 401 — 清空状态，弹登录框
+  const handleUnauthorized = useCallback(() => {
+    logout();
+    setAuthenticated(false);
+    setAuthUsername("");
+    setMonths([]);
+    setCurrentMonth(null);
+    setRecords([]);
+    setSummary(null);
+  }, []);
+
+  function handleAuthSuccess(username: string) {
+    setAuthenticated(true);
+    setAuthUsername(username);
+  }
+
   // P3-2: search/filter
   const [filter, setFilter] = useState<FilterState>(DEFAULT_FILTER);
 
@@ -58,7 +82,13 @@ export default function Home() {
   const [rulesOpen, setRulesOpen] = useState(false);
 
   // P3-5: budget — lifted from AiInsightPanel for notification access
-  const [budget, setBudget] = useState<string>("");
+  const [budget, setBudgetRaw] = useState<string>(() => {
+    try { return localStorage.getItem("finance_budget") ?? ""; } catch { return ""; }
+  });
+  const setBudget = useCallback((v: string) => {
+    setBudgetRaw(v);
+    try { localStorage.setItem("finance_budget", v); } catch { /* ignore quota */ }
+  }, []);
 
   // 健康检查：指数退避 2/4/8s
   const pingHealth = useCallback((attempt = 0) => {
@@ -78,6 +108,7 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    if (!authenticated) return;
     pingHealth();
     const onVisible = () => {
       if (document.visibilityState === "visible") pingHealth();
@@ -87,7 +118,7 @@ export default function Home() {
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [pingHealth]);
+  }, [pingHealth, authenticated]);
 
   const refreshMonths = useCallback(async (preferred?: string) => {
     try {
@@ -101,10 +132,10 @@ export default function Home() {
       const next =
         preferred && list.some((m) => m.month === preferred) ? preferred : list[0].month;
       setCurrentMonth(next);
-    } catch {
-      // silent — health check surfaces the error
+    } catch (e) {
+      if (e instanceof Error && e.message === "UNAUTHORIZED") handleUnauthorized();
     }
-  }, []);
+  }, [handleUnauthorized]);
 
   useEffect(() => {
     if (apiOnline) refreshMonths();
@@ -121,12 +152,22 @@ export default function Home() {
 
     fetchSummaryByMonth(currentMonth, { signal: ctrl.signal })
       .then((res) => { if (!ctrl.signal.aborted) setSummary(res.summary); })
-      .catch(() => { if (!ctrl.signal.aborted) setSummary(null); });
+      .catch((e) => {
+        if (!ctrl.signal.aborted) {
+          setSummary(null);
+          if (e instanceof Error && e.message === "UNAUTHORIZED") handleUnauthorized();
+        }
+      });
 
     setRecordsLoading(true);
     fetchRecordsByMonth(currentMonth, { signal: ctrl.signal })
       .then(({ records: rows }) => { if (!ctrl.signal.aborted) setRecords(rows); })
-      .catch(() => { if (!ctrl.signal.aborted) setRecords([]); })
+      .catch((e) => {
+        if (!ctrl.signal.aborted) {
+          setRecords([]);
+          if (e instanceof Error && e.message === "UNAUTHORIZED") handleUnauthorized();
+        }
+      })
       .finally(() => { if (!ctrl.signal.aborted) setRecordsLoading(false); });
 
     return () => { ctrl.abort(); setRecordsLoading(false); };
@@ -166,6 +207,21 @@ export default function Home() {
   // P3-4 + P3-2: apply category rules then filter
   const processedRecords = useMemo(() => applyRules(records, rules), [records, rules]);
 
+  // 饼图用规则应用后的数据，与过滤器分类保持一致（不依赖后端 summary.by_category）
+  const categoryData = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const r of processedRecords) {
+      if (r.income_or_expense !== "支出") continue;
+      const cat = r.ai_category || r.category || "未分类";
+      map[cat] = (map[cat] ?? 0) + (r.amount ?? 0);
+    }
+    return Object.fromEntries(
+      Object.entries(map)
+        .map(([k, v]): [string, number] => [k, Math.round(v * 100) / 100])
+        .sort((a, b) => b[1] - a[1])
+    );
+  }, [processedRecords]);
+
   const filteredRecords = useMemo(() => {
     if (!filter.search && filter.direction === "all" && !filter.category) return processedRecords;
     return processedRecords.filter((r) => {
@@ -188,6 +244,9 @@ export default function Home() {
   }
 
   function handleImported(result: ImportResult) {
+    result.months.forEach((m) => {
+      try { localStorage.removeItem(aiInsightCacheKey(m)); } catch { /* ignore */ }
+    });
     const latest =
       result.months.length > 0 ? result.months.sort().slice(-1)[0] : undefined;
     refreshMonths(latest);
@@ -205,6 +264,7 @@ export default function Home() {
       await deleteMonth(currentMonth);
       await refreshMonths();
     } catch (e) {
+      if (e instanceof Error && e.message === "UNAUTHORIZED") { handleUnauthorized(); return; }
       alert(e instanceof Error ? e.message : "删除失败，请稍后重试");
     }
   }
@@ -233,12 +293,14 @@ export default function Home() {
     a.href = url;
     a.download = `账单_${currentMonth ?? "导出"}.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   const hasPrevMonthData = compareEnabled && previousRecords.length > 0;
 
   return (
+    <>
+    {!authenticated && <AuthModal onSuccess={handleAuthSuccess} />}
     <main className="max-w-6xl mx-auto px-4 py-8 lg:py-12">
       {/* Header */}
       <header className="flex items-center justify-between mb-8 flex-wrap gap-2 no-print">
@@ -314,12 +376,27 @@ export default function Home() {
               后端{apiOnline === null ? "检测中" : apiOnline ? "在线" : "离线 · 点此重连"}
             </span>
           </button>
+
+          {/* User / logout */}
+          {authenticated && (
+            <div className="flex items-center gap-2 pl-1 border-l border-border">
+              <span className="text-xs text-gray-500 dark:text-gray-400">{authUsername}</span>
+              <button
+                type="button"
+                onClick={handleUnauthorized}
+                title="退出登录"
+                className="text-xs text-gray-500 hover:text-red-400 transition-colors"
+              >
+                退出
+              </button>
+            </div>
+          )}
         </div>
       </header>
 
       {/* Upload */}
       <section className="mb-6 no-print">
-        <UploadCard onImported={handleImported} />
+        <UploadCard onImported={handleImported} onUnauthorized={handleUnauthorized} />
       </section>
 
       {/* 月份选择 + 对比开关 */}
@@ -373,7 +450,7 @@ export default function Home() {
             <SummaryCards summary={summary} />
           </section>
 
-          {/* P3-2: filter bar */}
+          {/* P3-2: filter bar + record table */}
           {records.length > 0 && (
             <section className="mb-4 no-print">
               <RecordFilter
@@ -384,18 +461,24 @@ export default function Home() {
             </section>
           )}
 
+          {records.length > 0 && (
+            <section className="mb-6 no-print">
+              <RecordTable records={filteredRecords} loading={recordsLoading} />
+            </section>
+          )}
+
           <section className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
-            <CategoryPieChart data={summary.by_category} />
-            <MonthlyTrendChart records={filteredRecords} loading={recordsLoading} />
+            <CategoryPieChart data={categoryData} />
+            <MonthlyTrendChart records={processedRecords} loading={recordsLoading} />
           </section>
 
           <section className="mb-6 no-print">
             <AiInsightPanel
-              records={filteredRecords}
-              previousMonthRecords={hasPrevMonthData ? previousRecords : undefined}
+              month={currentMonth}
+              previousMonth={hasPrevMonthData ? previousMonth(currentMonth!) : undefined}
               budget={budget}
               onBudgetChange={setBudget}
-              month={currentMonth}
+              onUnauthorized={handleUnauthorized}
             />
           </section>
         </>
@@ -412,5 +495,6 @@ export default function Home() {
         onRulesChange={() => setRules(loadRules())}
       />
     </main>
+    </>
   );
 }

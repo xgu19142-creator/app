@@ -1,0 +1,161 @@
+# ============================================================
+# Finance Analyzer — 后端部署
+#
+# 部署顺序：
+#   1. kubectl apply -f sealos/secret.yaml   （先创建 Secret）
+#   2. kubectl apply -f sealos/backend.yaml
+#   3. kubectl apply -f sealos/frontend.yaml
+#
+# 替换所有 <YOUR_*> 占位符后再 apply
+# ============================================================
+
+# ── PVC：SQLite 数据持久化 ──────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: finance-backend-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+
+---
+# ── Deployment ──────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: finance-backend
+  labels:
+    app: finance-backend
+spec:
+  replicas: 1          # SQLite 单写，不可多副本
+  selector:
+    matchLabels:
+      app: finance-backend
+  template:
+    metadata:
+      labels:
+        app: finance-backend
+    spec:
+      securityContext:
+        fsGroup: 1000          # 让 K8s 把 PVC 挂载目录改为 appuser(GID 1000) 可写
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: backend
+          # 运行 .\build-push.ps1 后替换为实际镜像地址
+          image: docker.io/xiaoxin21/finance-backend:latest
+          imagePullPolicy: Always
+          securityContext:
+            runAsUser: 1000    # appuser 在 python:3.12-slim 里的 UID
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - containerPort: 8000
+          env:
+            - name: PORT
+              value: "8000"
+            # 敏感配置从 Secret 读取
+            - name: AI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: finance-secrets
+                  key: AI_API_KEY
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: finance-secrets
+                  key: SECRET_KEY
+            - name: AI_BASE_URL
+              value: "https://api.deepseek.com/v1"
+            - name: AI_MODEL
+              value: "deepseek-v4-pro"
+            # 部署完前端后填入前端公网域名，多个用逗号分隔
+            - name: FRONTEND_URL
+              value: "https://xiaoxin199.cloud.sealos.io"
+            # Sealos 通配域名支持（*.cloud.sealos.io）
+            # 已由 FRONTEND_URL 精确覆盖，这里保留 LAN 访问兜底即可
+            # - name: CORS_ORIGIN_REGEX
+            #   value: "^https://.*\\.cloud\\.sealos\\.io$"
+            # 覆盖 AI Prompt 中的用户背景描述，不设则用代码默认值
+            - name: AI_USER_CONTEXT
+              value: "中国大学生，主要收入是父母生活费 + 偶尔兼职"
+            - name: LOG_LEVEL
+              value: "INFO"
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: finance-backend-data
+
+---
+# ── Service（集群内访问）────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: finance-backend
+spec:
+  selector:
+    app: finance-backend
+  ports:
+    - port: 8000
+      targetPort: 8000
+
+---
+# ── Ingress（公网 HTTPS，Sealos 自动签证书）────────────────
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: finance-backend
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "180"
+    # SSE 流式响应必须关闭代理缓冲，否则 AI 洞察不会实时推送
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-cache: "off"
+    # 上传文件最大 10MB（后端限 5MB，这里留一倍余量）
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+spec:
+  rules:
+    - host: xiaoxin199-api.cloud.sealos.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: finance-backend
+                port:
+                  number: 8000
+  tls:
+    - hosts:
+        - xiaoxin199-api.cloud.sealos.io
+      secretName: finance-backend-tls

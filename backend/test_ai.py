@@ -13,10 +13,10 @@ load_dotenv(Path(__file__).parent / ".env")
 
 sys.path.insert(0, str(Path(__file__).parent))
 from app.routers.analysis import (
-    _compute_summary,
     _enrich_for_prompt,
     _top_transactions_by_category,
 )
+from app.services.summary import compute_summary
 from app.services.csv_parser import parse_alipay_csv
 from app.services.wechat_parser import parse_wechat_excel
 
@@ -81,7 +81,7 @@ _UNUSED_FAKE_RECORDS = [
 
 
 def build_prompt(records, budget=None, prev=None):
-    summary = _compute_summary(records)
+    summary = compute_summary(records)
     extra = _enrich_for_prompt(records)
     top_txns = _top_transactions_by_category(records)
 

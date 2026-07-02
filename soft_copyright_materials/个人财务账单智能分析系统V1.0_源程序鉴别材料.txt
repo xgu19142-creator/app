@@ -1,0 +1,3075 @@
+// ===== 文件：frontend/src/app/page.tsx =====
+0001: "use client";
+0002: 
+0003: import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+0004: import dynamic from "next/dynamic";
+0005: import UploadCard from "@/components/UploadCard";
+0006: import SummaryCards from "@/components/SummaryCards";
+0007: import AiInsightPanel, { aiInsightCacheKey } from "@/components/AiInsightPanel";
+0008: import ThemeToggle from "@/components/ThemeToggle";
+0009: import RecordFilter, { DEFAULT_FILTER, type FilterState } from "@/components/RecordFilter";
+0010: import CategoryRulesModal from "@/components/CategoryRulesModal";
+0011: import RecordTable from "@/components/RecordTable";
+0012: import AuthModal from "@/components/AuthModal";
+0013: 
+0014: // Recharts is large + client-only — split into separate chunks
+0015: const ChartFallback = () => (
+0016:   <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-600 dark:text-gray-500 text-sm">
+0017:     图表加载中...
+0018:   </div>
+0019: );
+0020: const CategoryPieChart = dynamic(() => import("@/components/CategoryPieChart"), {
+0021:   ssr: false,
+0022:   loading: ChartFallback,
+0023: });
+0024: const MonthlyTrendChart = dynamic(() => import("@/components/MonthlyTrendChart"), {
+0025:   ssr: false,
+0026:   loading: ChartFallback,
+0027: });
+0028: 
+0029: import {
+0030:   checkHealth,
+0031:   listMonths,
+0032:   fetchRecordsByMonth,
+0033:   fetchSummaryByMonth,
+0034:   deleteMonth,
+0035:   getAuthToken,
+0036:   getAuthUsername,
+0037:   logout,
+0038:   type MonthEntry,
+0039:   type ImportResult,
+0040: } from "@/lib/api";
+0041: import { previousMonth } from "@/lib/month";
+0042: import { applyRules, loadRules } from "@/lib/categoryRules";
+0043: import { sendBudgetNotification } from "@/lib/notifications";
+0044: import type { BillRecord, BillSummary } from "@/types/bill";
+0045: 
+0046: export default function Home() {
+0047:   const [authenticated, setAuthenticated] = useState<boolean>(() => !!getAuthToken());
+0048:   const [authUsername, setAuthUsername] = useState<string>(() => getAuthUsername() ?? "");
+0049: 
+0050:   const [records, setRecords] = useState<BillRecord[]>([]);
+0051:   const [recordsLoading, setRecordsLoading] = useState(false);
+0052:   const [summary, setSummary] = useState<BillSummary | null>(null);
+0053:   const [months, setMonths] = useState<MonthEntry[]>([]);
+0054:   const [currentMonth, setCurrentMonth] = useState<string | null>(null);
+0055:   const [compareEnabled, setCompareEnabled] = useState(false);
+0056:   const [previousRecords, setPreviousRecords] = useState<BillRecord[]>([]);
+0057:   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
+0058:   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+0059:   const lastNotifyKeyRef = useRef<string>("");
+0060: 
+0061:   // 统一处理 401 — 清空状态，弹登录框
+0062:   const handleUnauthorized = useCallback(() => {
+0063:     logout();
+0064:     setAuthenticated(false);
+0065:     setAuthUsername("");
+0066:     setMonths([]);
+0067:     setCurrentMonth(null);
+0068:     setRecords([]);
+0069:     setSummary(null);
+0070:   }, []);
+0071: 
+0072:   function handleAuthSuccess(username: string) {
+0073:     setAuthenticated(true);
+0074:     setAuthUsername(username);
+0075:   }
+0076: 
+0077:   // P3-2: search/filter
+0078:   const [filter, setFilter] = useState<FilterState>(DEFAULT_FILTER);
+0079: 
+0080:   // P3-4: custom category rules
+0081:   const [rules, setRules] = useState(() => loadRules());
+0082:   const [rulesOpen, setRulesOpen] = useState(false);
+0083: 
+0084:   // P3-5: budget — lifted from AiInsightPanel for notification access
+0085:   const [budget, setBudgetRaw] = useState<string>(() => {
+0086:     try { return localStorage.getItem("finance_budget") ?? ""; } catch { return ""; }
+0087:   });
+0088:   const setBudget = useCallback((v: string) => {
+0089:     setBudgetRaw(v);
+0090:     try { localStorage.setItem("finance_budget", v); } catch { /* ignore quota */ }
+0091:   }, []);
+0092: 
+0093:   // 健康检查：指数退避 2/4/8s
+0094:   const pingHealth = useCallback((attempt = 0) => {
+0095:     if (retryTimerRef.current) {
+0096:       clearTimeout(retryTimerRef.current);
+0097:       retryTimerRef.current = null;
+0098:     }
+0099:     checkHealth()
+0100:       .then(() => setApiOnline(true))
+0101:       .catch(() => {
+0102:         setApiOnline(false);
+0103:         if (attempt < 3) {
+0104:           const delay = 2000 * 2 ** attempt;
+0105:           retryTimerRef.current = setTimeout(() => pingHealth(attempt + 1), delay);
+0106:         }
+0107:       });
+0108:   }, []);
+0109: 
+0110:   useEffect(() => {
+0111:     if (!authenticated) return;
+0112:     pingHealth();
+0113:     const onVisible = () => {
+0114:       if (document.visibilityState === "visible") pingHealth();
+0115:     };
+0116:     document.addEventListener("visibilitychange", onVisible);
+0117:     return () => {
+0118:       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+0119:       document.removeEventListener("visibilitychange", onVisible);
+0120:     };
+0121:   }, [pingHealth, authenticated]);
+0122: 
+0123:   const refreshMonths = useCallback(async (preferred?: string) => {
+0124:     try {
+0125:       const { months: list } = await listMonths();
+0126:       setMonths(list);
+0127:       if (list.length === 0) {
+0128:         setCurrentMonth(null);
+0129:         setRecords([]);
+0130:         return;
+0131:       }
+0132:       const next =
+0133:         preferred && list.some((m) => m.month === preferred) ? preferred : list[0].month;
+0134:       setCurrentMonth(next);
+0135:     } catch (e) {
+0136:       if (e instanceof Error && e.message === "UNAUTHORIZED") handleUnauthorized();
+0137:     }
+0138:   }, [handleUnauthorized]);
+0139: 
+0140:   useEffect(() => {
+0141:     if (apiOnline) refreshMonths();
+0142:   }, [apiOnline, refreshMonths]);
+0143: 
+0144:   // 切月份 → summary 优先，records 惰性
+0145:   useEffect(() => {
+0146:     if (!currentMonth) {
+0147:       setRecords([]);
+0148:       setSummary(null);
+0149:       return;
+0150:     }
+0151:     const ctrl = new AbortController();
+0152: 
+0153:     fetchSummaryByMonth(currentMonth, { signal: ctrl.signal })
+0154:       .then((res) => { if (!ctrl.signal.aborted) setSummary(res.summary); })
+0155:       .catch((e) => {
+0156:         if (!ctrl.signal.aborted) {
+0157:           setSummary(null);
+0158:           if (e instanceof Error && e.message === "UNAUTHORIZED") handleUnauthorized();
+0159:         }
+0160:       });
+0161: 
+0162:     setRecordsLoading(true);
+0163:     fetchRecordsByMonth(currentMonth, { signal: ctrl.signal })
+0164:       .then(({ records: rows }) => { if (!ctrl.signal.aborted) setRecords(rows); })
+0165:       .catch((e) => {
+0166:         if (!ctrl.signal.aborted) {
+0167:           setRecords([]);
+0168:           if (e instanceof Error && e.message === "UNAUTHORIZED") handleUnauthorized();
+0169:         }
+0170:       })
+0171:       .finally(() => { if (!ctrl.signal.aborted) setRecordsLoading(false); });
+0172: 
+0173:     return () => { ctrl.abort(); setRecordsLoading(false); };
+0174:   }, [currentMonth]);
+0175: 
+0176:   // 上月对比
+0177:   useEffect(() => {
+0178:     if (!compareEnabled || !currentMonth) {
+0179:       setPreviousRecords([]);
+0180:       return;
+0181:     }
+0182:     const ctrl = new AbortController();
+0183:     const prev = previousMonth(currentMonth);
+0184:     fetchRecordsByMonth(prev, { signal: ctrl.signal })
+0185:       .then(({ records }) => { if (!ctrl.signal.aborted) setPreviousRecords(records); })
+0186:       .catch(() => { if (!ctrl.signal.aborted) setPreviousRecords([]); });
+0187:     return () => ctrl.abort();
+0188:   }, [compareEnabled, currentMonth]);
+0189: 
+0190:   // P3-5: budget overage notification（每个"月份+超支额"组合只通知一次）
+0191:   useEffect(() => {
+0192:     if (!summary || !budget || !currentMonth) return;
+0193:     const budgetNum = parseFloat(budget);
+0194:     if (!isFinite(budgetNum) || budgetNum <= 0) return;
+0195:     if (summary.total_expense > budgetNum) {
+0196:       const overage = (summary.total_expense - budgetNum).toFixed(0);
+0197:       const key = `${currentMonth}|${budgetNum}|${overage}`;
+0198:       if (lastNotifyKeyRef.current === key) return;
+0199:       lastNotifyKeyRef.current = key;
+0200:       sendBudgetNotification(
+0201:         "⚠️ 本月支出已超预算",
+0202:         `已支出 ¥${summary.total_expense.toFixed(0)}，超出预算 ¥${overage}`,
+0203:       );
+0204:     }
+0205:   }, [summary, budget, currentMonth]);
+0206: 
+0207:   // P3-4 + P3-2: apply category rules then filter
+0208:   const processedRecords = useMemo(() => applyRules(records, rules), [records, rules]);
+0209: 
+0210:   // 饼图用规则应用后的数据，与过滤器分类保持一致（不依赖后端 summary.by_category）
+0211:   const categoryData = useMemo(() => {
+0212:     const map: Record<string, number> = {};
+0213:     for (const r of processedRecords) {
+0214:       if (r.income_or_expense !== "支出") continue;
+0215:       const cat = r.ai_category || r.category || "未分类";
+0216:       map[cat] = (map[cat] ?? 0) + (r.amount ?? 0);
+0217:     }
+0218:     return Object.fromEntries(
+0219:       Object.entries(map)
+0220:         .map(([k, v]): [string, number] => [k, Math.round(v * 100) / 100])
+0221:         .sort((a, b) => b[1] - a[1])
+0222:     );
+0223:   }, [processedRecords]);
+0224: 
+0225:   const filteredRecords = useMemo(() => {
+0226:     if (!filter.search && filter.direction === "all" && !filter.category) return processedRecords;
+0227:     return processedRecords.filter((r) => {
+0228:       if (filter.direction !== "all" && r.income_or_expense !== filter.direction) return false;
+0229:       const cat = r.ai_category || r.category || "";
+0230:       if (filter.category && cat !== filter.category) return false;
+0231:       if (filter.search.trim()) {
+0232:         const q = filter.search.trim().toLowerCase();
+0233:         if (!(r.counterparty?.toLowerCase().includes(q) || r.product?.toLowerCase().includes(q)))
+0234:           return false;
+0235:       }
+0236:       return true;
+0237:     });
+0238:   }, [processedRecords, filter]);
+0239: 
+0240:   function manualRetry() {
+0241:     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+0242:     setApiOnline(null);
+0243:     pingHealth();
+0244:   }
+0245: 
+0246:   function handleImported(result: ImportResult) {
+0247:     result.months.forEach((m) => {
+0248:       try { localStorage.removeItem(aiInsightCacheKey(m)); } catch { /* ignore */ }
+0249:     });
+0250:     const latest =
+0251:       result.months.length > 0 ? result.months.sort().slice(-1)[0] : undefined;
+0252:     refreshMonths(latest);
+0253:   }
+0254: 
+0255:   // P3-3: print/PDF
+0256:   function handlePrint() {
+0257:     window.print();
+0258:   }
+0259: 
+0260:   async function handleDeleteMonth() {
+0261:     if (!currentMonth) return;
+0262:     if (!window.confirm(`确认删除 ${currentMonth} 的全部记录？此操作不可恢复。`)) return;
+0263:     try {
+0264:       await deleteMonth(currentMonth);
+0265:       await refreshMonths();
+0266:     } catch (e) {
+0267:       if (e instanceof Error && e.message === "UNAUTHORIZED") { handleUnauthorized(); return; }
+0268:       alert(e instanceof Error ? e.message : "删除失败，请稍后重试");
+0269:     }
+0270:   }
+0271: 
+0272:   function handleExportCsv() {
+0273:     if (filteredRecords.length === 0) return;
+0274:     const headers = ["交易时间", "收/支", "金额", "分类", "交易对方", "商品说明", "支付方式", "状态", "订单号", "备注"];
+0275:     const rows = filteredRecords.map((r) => [
+0276:       r.transaction_time ?? "",
+0277:       r.income_or_expense ?? "",
+0278:       r.amount ?? "",
+0279:       r.ai_category || r.category || "",
+0280:       r.counterparty ?? "",
+0281:       r.product ?? "",
+0282:       r.payment_method ?? "",
+0283:       r.status ?? "",
+0284:       r.order_id ?? "",
+0285:       r.note ?? "",
+0286:     ]);
+0287:     const csv = [headers, ...rows]
+0288:       .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(","))
+0289:       .join("\n");
+0290:     const blob = new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8;" });
+0291:     const url = URL.createObjectURL(blob);
+0292:     const a = document.createElement("a");
+0293:     a.href = url;
+0294:     a.download = `账单_${currentMonth ?? "导出"}.csv`;
+0295:     a.click();
+0296:     setTimeout(() => URL.revokeObjectURL(url), 1000);
+0297:   }
+0298: 
+0299:   const hasPrevMonthData = compareEnabled && previousRecords.length > 0;
+0300: 
+0301:   return (
+0302:     <>
+0303:     {!authenticated && <AuthModal onSuccess={handleAuthSuccess} />}
+0304:     <main className="max-w-6xl mx-auto px-4 py-8 lg:py-12">
+0305:       {/* Header */}
+0306:       <header className="flex items-center justify-between mb-8 flex-wrap gap-2 no-print">
+0307:         <div>
+0308:           <h1 className="text-2xl lg:text-3xl font-bold tracking-tight">
+0309:             财务分析 <span className="text-primary">·</span> Finance Analyzer
+0310:           </h1>
+0311:           <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
+0312:             支付宝/微信账单 → 自动清洗 → 持久化 → AI 洞察
+0313:           </p>
+0314:         </div>
+0315:         <div className="flex items-center gap-2 flex-wrap">
+0316:           {/* P3-1: theme toggle */}
+0317:           <ThemeToggle />
+0318: 
+0319:           {/* P3-4: category rules */}
+0320:           <button
+0321:             type="button"
+0322:             onClick={() => setRulesOpen(true)}
+0323:             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card text-xs text-gray-600 dark:text-gray-400 hover:border-primary/60 transition-colors"
+0324:           >
+0325:             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+0326:               <path d="M4 6h16M4 12h10M4 18h7"/>
+0327:             </svg>
+0328:             分类规则
+0329:           </button>
+0330: 
+0331:           {/* 导出 CSV */}
+0332:           <button
+0333:             type="button"
+0334:             onClick={handleExportCsv}
+0335:             disabled={filteredRecords.length === 0}
+0336:             title={filteredRecords.length === 0 ? "暂无数据可导出" : `导出当前 ${filteredRecords.length} 条记录`}
+0337:             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card text-xs text-gray-600 dark:text-gray-400 hover:border-primary/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+0338:           >
+0339:             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+0340:               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+0341:             </svg>
+0342:             导出 CSV
+0343:           </button>
+0344: 
+0345:           {/* P3-3: print/PDF */}
+0346:           <button
+0347:             type="button"
+0348:             onClick={handlePrint}
+0349:             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card text-xs text-gray-600 dark:text-gray-400 hover:border-primary/60 transition-colors"
+0350:           >
+0351:             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+0352:               <polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/>
+0353:               <rect x="6" y="14" width="12" height="8"/>
+0354:             </svg>
+0355:             打印/PDF
+0356:           </button>
+0357: 
+0358:           {/* Backend status */}
+0359:           <button
+0360:             type="button"
+0361:             onClick={manualRetry}
+0362:             disabled={apiOnline === null}
+0363:             title={apiOnline ? "后端在线" : apiOnline === false ? "点击重连" : "检测中"}
+0364:             className="flex items-center gap-2 text-xs hover:opacity-80 disabled:cursor-default"
+0365:           >
+0366:             <span
+0367:               className={`w-2 h-2 rounded-full ${
+0368:                 apiOnline === null
+0369:                   ? "bg-gray-500 animate-pulse"
+0370:                   : apiOnline
+0371:                   ? "bg-emerald-400"
+0372:                   : "bg-red-400"
+0373:               }`}
+0374:             />
+0375:             <span className="text-gray-600 dark:text-gray-400">
+0376:               后端{apiOnline === null ? "检测中" : apiOnline ? "在线" : "离线 · 点此重连"}
+0377:             </span>
+0378:           </button>
+0379: 
+0380:           {/* User / logout */}
+0381:           {authenticated && (
+0382:             <div className="flex items-center gap-2 pl-1 border-l border-border">
+0383:               <span className="text-xs text-gray-500 dark:text-gray-400">{authUsername}</span>
+0384:               <button
+0385:                 type="button"
+0386:                 onClick={handleUnauthorized}
+0387:                 title="退出登录"
+0388:                 className="text-xs text-gray-500 hover:text-red-400 transition-colors"
+0389:               >
+0390:                 退出
+0391:               </button>
+0392:             </div>
+0393:           )}
+0394:         </div>
+0395:       </header>
+0396: 
+0397:       {/* Upload */}
+0398:       <section className="mb-6 no-print">
+0399:         <UploadCard onImported={handleImported} onUnauthorized={handleUnauthorized} />
+0400:       </section>
+0401: 
+0402:       {/* 月份选择 + 对比开关 */}
+0403:       {months.length > 0 && (
+0404:         <section className="mb-6 flex items-center gap-3 flex-wrap rounded-xl bg-card border border-border px-4 py-3 no-print">
+0405:           <label className="text-sm text-gray-600 dark:text-gray-400">月份:</label>
+0406:           <select
+0407:             value={currentMonth ?? ""}
+0408:             onChange={(e) => setCurrentMonth(e.target.value)}
+0409:             className="px-3 py-1.5 rounded-lg bg-ink border border-border text-sm focus:border-primary focus:outline-none"
+0410:           >
+0411:             {months.map((m) => (
+0412:               <option key={m.month} value={m.month}>
+0413:                 {m.month}（{m.count} 条）
+0414:               </option>
+0415:             ))}
+0416:           </select>
+0417:           <button
+0418:             type="button"
+0419:             onClick={handleDeleteMonth}
+0420:             disabled={!currentMonth}
+0421:             title="删除当前月份全部记录"
+0422:             className="p-1.5 rounded-lg border border-border bg-card text-gray-400 hover:text-red-400 hover:border-red-400/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+0423:           >
+0424:             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+0425:               <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/>
+0426:             </svg>
+0427:           </button>
+0428:           <label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400 cursor-pointer ml-auto">
+0429:             <input
+0430:               type="checkbox"
+0431:               checked={compareEnabled}
+0432:               onChange={(e) => setCompareEnabled(e.target.checked)}
+0433:               className="accent-primary"
+0434:             />
+0435:             对比上月
+0436:             {compareEnabled && currentMonth && (
+0437:               <span className="text-xs text-gray-600 dark:text-gray-500">
+0438:                 （{previousMonth(currentMonth)}
+0439:                 {hasPrevMonthData ? `,${previousRecords.length} 条` : ",无数据"}）
+0440:               </span>
+0441:             )}
+0442:           </label>
+0443:         </section>
+0444:       )}
+0445: 
+0446:       {/* Dashboard */}
+0447:       {summary && (
+0448:         <>
+0449:           <section className="mb-6">
+0450:             <SummaryCards summary={summary} />
+0451:           </section>
+0452: 
+0453:           {/* P3-2: filter bar + record table */}
+0454:           {records.length > 0 && (
+0455:             <section className="mb-4 no-print">
+0456:               <RecordFilter
+0457:                 records={processedRecords}
+0458:                 filter={filter}
+0459:                 onFilterChange={setFilter}
+0460:               />
+0461:             </section>
+0462:           )}
+0463: 
+0464:           {records.length > 0 && (
+0465:             <section className="mb-6 no-print">
+0466:               <RecordTable records={filteredRecords} loading={recordsLoading} />
+0467:             </section>
+0468:           )}
+0469: 
+0470:           <section className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
+0471:             <CategoryPieChart data={categoryData} />
+0472:             <MonthlyTrendChart records={processedRecords} loading={recordsLoading} />
+0473:           </section>
+0474: 
+0475:           <section className="mb-6 no-print">
+0476:             <AiInsightPanel
+0477:               month={currentMonth}
+0478:               previousMonth={hasPrevMonthData ? previousMonth(currentMonth!) : undefined}
+0479:               budget={budget}
+0480:               onBudgetChange={setBudget}
+0481:               onUnauthorized={handleUnauthorized}
+0482:             />
+0483:           </section>
+0484:         </>
+0485:       )}
+0486: 
+0487:       <footer className="mt-16 text-center text-xs text-gray-600 dark:text-gray-500 no-print">
+0488:         v0.3.0 · 长期个人项目
+0489:       </footer>
+0490: 
+0491:       {/* P3-4: category rules modal */}
+0492:       <CategoryRulesModal
+0493:         open={rulesOpen}
+0494:         onClose={() => setRulesOpen(false)}
+0495:         onRulesChange={() => setRules(loadRules())}
+0496:       />
+0497:     </main>
+0498:     </>
+0499:   );
+0500: }
+
+// ===== 文件：frontend/src/lib/api.ts =====
+0001: import { BillRecord, BillSummary } from "@/types/bill";
+0002: 
+0003: const BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? "";
+0004: const FETCH_TIMEOUT_MS = 15_000;
+0005: 
+0006: // ── Auth token helpers ────────────────────────────────────────────────────────
+0007: 
+0008: const TOKEN_KEY = "auth_token";
+0009: const USERNAME_KEY = "auth_username";
+0010: 
+0011: export function getAuthToken(): string | null {
+0012:   if (typeof window === "undefined") return null;
+0013:   return localStorage.getItem(TOKEN_KEY);
+0014: }
+0015: 
+0016: export function getAuthUsername(): string | null {
+0017:   if (typeof window === "undefined") return null;
+0018:   return localStorage.getItem(USERNAME_KEY);
+0019: }
+0020: 
+0021: export function setAuthToken(token: string, username: string): void {
+0022:   localStorage.setItem(TOKEN_KEY, token);
+0023:   localStorage.setItem(USERNAME_KEY, username);
+0024: }
+0025: 
+0026: export function clearAuthToken(): void {
+0027:   localStorage.removeItem(TOKEN_KEY);
+0028:   localStorage.removeItem(USERNAME_KEY);
+0029: }
+0030: 
+0031: // ── Core request ──────────────────────────────────────────────────────────────
+0032: 
+0033: async function request<T>(path: string, init?: RequestInit): Promise<T> {
+0034:   const ctrl = new AbortController();
+0035:   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+0036:   init?.signal?.addEventListener("abort", () => ctrl.abort(init.signal?.reason), { once: true });
+0037: 
+0038:   const token = getAuthToken();
+0039:   const headers: Record<string, string> = {
+0040:     ...(init?.headers as Record<string, string>),
+0041:   };
+0042:   if (token) headers["Authorization"] = `Bearer ${token}`;
+0043: 
+0044:   try {
+0045:     const res = await fetch(`${BASE_URL}${path}`, { ...init, headers, signal: ctrl.signal });
+0046:     if (res.status === 401) {
+0047:       clearAuthToken();
+0048:       throw new Error("UNAUTHORIZED");
+0049:     }
+0050:     if (!res.ok) {
+0051:       const err = await res.json().catch(() => ({ detail: res.statusText }));
+0052:       throw new Error(err.detail ?? "请求失败");
+0053:     }
+0054:     return res.json() as Promise<T>;
+0055:   } finally {
+0056:     clearTimeout(timer);
+0057:   }
+0058: }
+0059: 
+0060: // ── Auth ──────────────────────────────────────────────────────────────────────
+0061: 
+0062: interface AuthResponse {
+0063:   access_token: string;
+0064:   token_type: string;
+0065:   username: string;
+0066: }
+0067: 
+0068: export async function login(username: string, password: string): Promise<void> {
+0069:   const form = new URLSearchParams();
+0070:   form.set("username", username);
+0071:   form.set("password", password);
+0072:   const res = await fetch(`${BASE_URL}/api/auth/login`, {
+0073:     method: "POST",
+0074:     headers: { "Content-Type": "application/x-www-form-urlencoded" },
+0075:     body: form.toString(),
+0076:   });
+0077:   if (!res.ok) {
+0078:     const err = await res.json().catch(() => ({ detail: res.statusText }));
+0079:     throw new Error(err.detail ?? "登录失败");
+0080:   }
+0081:   const data: AuthResponse = await res.json();
+0082:   setAuthToken(data.access_token, data.username);
+0083: }
+0084: 
+0085: export async function register(username: string, password: string): Promise<void> {
+0086:   const res = await fetch(`${BASE_URL}/api/auth/register`, {
+0087:     method: "POST",
+0088:     headers: { "Content-Type": "application/json" },
+0089:     body: JSON.stringify({ username, password }),
+0090:   });
+0091:   if (!res.ok) {
+0092:     const err = await res.json().catch(() => ({ detail: res.statusText }));
+0093:     throw new Error(err.detail ?? "注册失败");
+0094:   }
+0095:   const data: AuthResponse = await res.json();
+0096:   setAuthToken(data.access_token, data.username);
+0097: }
+0098: 
+0099: export function logout(): void {
+0100:   clearAuthToken();
+0101: }
+0102: 
+0103: // ── Health ──────────────────────────────────────────────────────────────────
+0104: 
+0105: export async function checkHealth(): Promise<{ status: string; version: string }> {
+0106:   return request("/api/health");
+0107: }
+0108: 
+0109: // ── Bills ───────────────────────────────────────────────────────────────────
+0110: 
+0111: export async function parseBill(file: File): Promise<{ records: BillRecord[] }> {
+0112:   const form = new FormData();
+0113:   form.append("file", file);
+0114:   return request("/api/bills/parse", { method: "POST", body: form });
+0115: }
+0116: 
+0117: export interface ImportResult {
+0118:   inserted: number;
+0119:   skipped: number;
+0120:   months: string[];
+0121: }
+0122: 
+0123: export async function importBill(file: File): Promise<ImportResult> {
+0124:   const form = new FormData();
+0125:   form.append("file", file);
+0126:   return request("/api/bills/import", { method: "POST", body: form });
+0127: }
+0128: 
+0129: export interface MonthEntry {
+0130:   month: string;
+0131:   count: number;
+0132: }
+0133: 
+0134: export async function listMonths(): Promise<{ months: MonthEntry[] }> {
+0135:   return request("/api/bills/months");
+0136: }
+0137: 
+0138: export async function fetchRecordsByMonth(
+0139:   month: string,
+0140:   opts?: { limit?: number; offset?: number; signal?: AbortSignal }
+0141: ): Promise<{ month: string; records: BillRecord[]; total?: number }> {
+0142:   const params = new URLSearchParams({ month });
+0143:   if (opts?.limit != null) params.set("limit", String(opts.limit));
+0144:   if (opts?.offset != null) params.set("offset", String(opts.offset));
+0145:   return request(`/api/bills/records?${params.toString()}`, { signal: opts?.signal });
+0146: }
+0147: 
+0148: export async function fetchSummaryByMonth(
+0149:   month: string,
+0150:   opts?: { signal?: AbortSignal }
+0151: ): Promise<{ month: string; summary: BillSummary }> {
+0152:   return request(`/api/bills/summary?month=${encodeURIComponent(month)}`, {
+0153:     signal: opts?.signal,
+0154:   });
+0155: }
+0156: 
+0157: export async function deleteMonth(month: string): Promise<{ deleted: number }> {
+0158:   return request(`/api/bills/month/${encodeURIComponent(month)}`, {
+0159:     method: "DELETE",
+0160:   });
+0161: }
+0162: 
+0163: // ── Analysis ─────────────────────────────────────────────────────────────────
+0164: 
+0165: export interface AiStreamHandlers {
+0166:   onDelta: (text: string) => void;
+0167:   onDone?: () => void;
+0168:   onError?: (msg: string) => void;
+0169:   signal?: AbortSignal;
+0170: }
+0171: 
+0172: export async function streamAiInsights(
+0173:   month: string,
+0174:   handlers: AiStreamHandlers,
+0175:   budget?: number,
+0176:   previousMonth?: string,
+0177: ): Promise<void> {
+0178:   const token = getAuthToken();
+0179:   const headers: Record<string, string> = { "Content-Type": "application/json" };
+0180:   if (token) headers["Authorization"] = `Bearer ${token}`;
+0181: 
+0182:   const res = await fetch(`${BASE_URL}/api/analysis/ai-insights`, {
+0183:     method: "POST",
+0184:     headers,
+0185:     body: JSON.stringify({ month, budget, previous_month: previousMonth }),
+0186:     signal: handlers.signal,
+0187:   });
+0188: 
+0189:   if (res.status === 401) {
+0190:     clearAuthToken();
+0191:     throw new Error("UNAUTHORIZED");
+0192:   }
+0193:   if (!res.ok || !res.body) {
+0194:     const err = await res.json().catch(() => ({ detail: res.statusText }));
+0195:     throw new Error(err.detail ?? "AI 请求失败");
+0196:   }
+0197: 
+0198:   const reader = res.body.getReader();
+0199:   const decoder = new TextDecoder();
+0200:   let buffer = "";
+0201: 
+0202:   while (true) {
+0203:     const { done, value } = await reader.read();
+0204:     if (done) break;
+0205:     buffer += decoder.decode(value, { stream: true });
+0206: 
+0207:     let sep: number;
+0208:     while ((sep = buffer.indexOf("\n\n")) !== -1) {
+0209:       const event = buffer.slice(0, sep);
+0210:       buffer = buffer.slice(sep + 2);
+0211:       const dataLine = event.split("\n").find((l) => l.startsWith("data:"));
+0212:       if (!dataLine) continue;
+0213:       const payload = dataLine.slice(5).trim();
+0214:       if (!payload) continue;
+0215:       try {
+0216:         const obj = JSON.parse(payload);
+0217:         if (obj.delta) handlers.onDelta(obj.delta);
+0218:         else if (obj.error) handlers.onError?.(obj.error);
+0219:         else if (obj.done) handlers.onDone?.();
+0220:       } catch {
+0221:         // 单个事件 JSON 解析失败就跳过
+0222:       }
+0223:     }
+0224:   }
+0225: }
+
+// ===== 文件：frontend/src/components/AuthModal.tsx =====
+0001: "use client";
+0002: 
+0003: import { FormEvent, useState } from "react";
+0004: import { login, register } from "@/lib/api";
+0005: 
+0006: interface Props {
+0007:   onSuccess: (username: string) => void;
+0008: }
+0009: 
+0010: export default function AuthModal({ onSuccess }: Props) {
+0011:   const [mode, setMode] = useState<"login" | "register">("login");
+0012:   const [username, setUsername] = useState("");
+0013:   const [password, setPassword] = useState("");
+0014:   const [error, setError] = useState("");
+0015:   const [loading, setLoading] = useState(false);
+0016: 
+0017:   async function handleSubmit(e: FormEvent) {
+0018:     e.preventDefault();
+0019:     setError("");
+0020:     setLoading(true);
+0021:     try {
+0022:       if (mode === "login") {
+0023:         await login(username, password);
+0024:       } else {
+0025:         await register(username, password);
+0026:       }
+0027:       onSuccess(username);
+0028:     } catch (err) {
+0029:       setError(err instanceof Error ? err.message : "操作失败");
+0030:     } finally {
+0031:       setLoading(false);
+0032:     }
+0033:   }
+0034: 
+0035:   return (
+0036:     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+0037:       <div className="w-full max-w-sm mx-4 rounded-2xl bg-card border border-border shadow-2xl p-8">
+0038:         <h1 className="text-xl font-bold text-center mb-1 text-foreground">个人财务分析</h1>
+0039:         <p className="text-sm text-center text-gray-500 dark:text-gray-400 mb-6">
+0040:           {mode === "login" ? "登录你的账户" : "创建新账户"}
+0041:         </p>
+0042: 
+0043:         <div className="flex rounded-lg bg-muted p-1 mb-6 gap-1">
+0044:           <button
+0045:             type="button"
+0046:             onClick={() => { setMode("login"); setError(""); }}
+0047:             className={`flex-1 text-sm py-1.5 rounded-md font-medium transition-colors ${
+0048:               mode === "login"
+0049:                 ? "bg-card text-foreground shadow-sm"
+0050:                 : "text-gray-500 hover:text-foreground"
+0051:             }`}
+0052:           >
+0053:             登录
+0054:           </button>
+0055:           <button
+0056:             type="button"
+0057:             onClick={() => { setMode("register"); setError(""); }}
+0058:             className={`flex-1 text-sm py-1.5 rounded-md font-medium transition-colors ${
+0059:               mode === "register"
+0060:                 ? "bg-card text-foreground shadow-sm"
+0061:                 : "text-gray-500 hover:text-foreground"
+0062:             }`}
+0063:           >
+0064:             注册
+0065:           </button>
+0066:         </div>
+0067: 
+0068:         <form onSubmit={handleSubmit} className="space-y-4">
+0069:           <div>
+0070:             <label className="block text-sm font-medium text-foreground mb-1.5">用户名</label>
+0071:             <input
+0072:               type="text"
+0073:               value={username}
+0074:               onChange={(e) => setUsername(e.target.value)}
+0075:               placeholder="2-32 个字符"
+0076:               required
+0077:               autoFocus
+0078:               className="w-full px-3 py-2 rounded-lg border border-border bg-background text-foreground text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 placeholder:text-gray-400"
+0079:             />
+0080:           </div>
+0081:           <div>
+0082:             <label className="block text-sm font-medium text-foreground mb-1.5">密码</label>
+0083:             <input
+0084:               type="password"
+0085:               value={password}
+0086:               onChange={(e) => setPassword(e.target.value)}
+0087:               placeholder={mode === "register" ? "至少 6 位" : ""}
+0088:               required
+0089:               className="w-full px-3 py-2 rounded-lg border border-border bg-background text-foreground text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 placeholder:text-gray-400"
+0090:             />
+0091:           </div>
+0092: 
+0093:           {error && (
+0094:             <p className="text-sm text-red-500 bg-red-50 dark:bg-red-950/30 rounded-lg px-3 py-2">
+0095:               {error}
+0096:             </p>
+0097:           )}
+0098: 
+0099:           <button
+0100:             type="submit"
+0101:             disabled={loading}
+0102:             className="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium transition-colors"
+0103:           >
+0104:             {loading ? "处理中..." : mode === "login" ? "登录" : "注册"}
+0105:           </button>
+0106:         </form>
+0107:       </div>
+0108:     </div>
+0109:   );
+0110: }
+
+// ===== 文件：frontend/src/components/UploadCard.tsx =====
+0001: "use client";
+0002: 
+0003: import { useRef, useState } from "react";
+0004: import clsx from "clsx";
+0005: import { importBill, type ImportResult } from "@/lib/api";
+0006: 
+0007: interface Props {
+0008:   onImported: (result: ImportResult) => void;
+0009:   onUnauthorized?: () => void;
+0010: }
+0011: 
+0012: const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 与后端 bills.py 同步
+0013: 
+0014: export default function UploadCard({ onImported, onUnauthorized }: Props) {
+0015:   const inputRef = useRef<HTMLInputElement>(null);
+0016:   const [dragging, setDragging] = useState(false);
+0017:   const [loading, setLoading] = useState(false);
+0018:   const [error, setError] = useState<string | null>(null);
+0019:   const [fileName, setFileName] = useState<string | null>(null);
+0020:   const [lastStats, setLastStats] = useState<{ inserted: number; skipped: number } | null>(null);
+0021: 
+0022:   async function handleFile(file: File) {
+0023:     setError(null);
+0024:     setLastStats(null);
+0025:     if (file.size > MAX_UPLOAD_BYTES) {
+0026:       setError(`文件 ${(file.size / 1024 / 1024).toFixed(1)}MB,超过 5MB 限制`);
+0027:       return;
+0028:     }
+0029:     setLoading(true);
+0030:     setFileName(file.name);
+0031:     try {
+0032:       const result = await importBill(file);
+0033:       setLastStats({ inserted: result.inserted, skipped: result.skipped });
+0034:       onImported(result);
+0035:     } catch (e: unknown) {
+0036:       if (e instanceof Error && e.message === "UNAUTHORIZED") {
+0037:         onUnauthorized?.();
+0038:         return;
+0039:       }
+0040:       setFileName(null);
+0041:       setError(e instanceof Error ? e.message : "上传失败");
+0042:     } finally {
+0043:       setLoading(false);
+0044:       // 清空 input value，确保选同一文件仍能触发 onChange
+0045:       if (inputRef.current) inputRef.current.value = "";
+0046:     }
+0047:   }
+0048: 
+0049:   function onDrop(e: React.DragEvent<HTMLDivElement>) {
+0050:     e.preventDefault();
+0051:     setDragging(false);
+0052:     const file = e.dataTransfer.files?.[0];
+0053:     if (file) handleFile(file);
+0054:   }
+0055: 
+0056:   return (
+0057:     <div
+0058:       role="button"
+0059:       tabIndex={0}
+0060:       onDragOver={(e) => {
+0061:         e.preventDefault();
+0062:         setDragging(true);
+0063:       }}
+0064:       onDragLeave={() => setDragging(false)}
+0065:       onDrop={onDrop}
+0066:       onClick={() => inputRef.current?.click()}
+0067:       onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inputRef.current?.click(); } }}
+0068:       className={clsx(
+0069:         "rounded-2xl border-2 border-dashed p-8 text-center cursor-pointer transition-all",
+0070:         dragging
+0071:           ? "border-primary bg-primary/10"
+0072:           : "border-border bg-card hover:border-primary/60 hover:bg-card/80"
+0073:       )}
+0074:     >
+0075:       <input
+0076:         ref={inputRef}
+0077:         type="file"
+0078:         accept=".csv,.xlsx,.xls"
+0079:         className="hidden"
+0080:         onChange={(e) => {
+0081:           const file = e.target.files?.[0];
+0082:           if (file) handleFile(file);
+0083:         }}
+0084:       />
+0085:       <div className="flex flex-col items-center gap-2">
+0086:         <div className="text-4xl">📂</div>
+0087:         <p className="text-lg font-medium">
+0088:           {loading ? "解析并入库..." : fileName ?? "拖拽账单文件到此处"}
+0089:         </p>
+0090:         <p className="text-sm text-gray-600 dark:text-gray-400">
+0091:           支持支付宝 CSV / 微信 XLSX。重复账单自动按订单号去重
+0092:         </p>
+0093:         {lastStats && !error && (
+0094:           <p className="text-sm text-emerald-400 mt-2">
+0095:             ✓ 新增 {lastStats.inserted} 条
+0096:             {lastStats.skipped > 0 && `,跳过重复 ${lastStats.skipped} 条`}
+0097:           </p>
+0098:         )}
+0099:         {error && <p className="text-sm text-red-400 mt-2">{error}</p>}
+0100:       </div>
+0101:     </div>
+0102:   );
+0103: }
+
+// ===== 文件：frontend/src/components/AiInsightPanel.tsx =====
+0001: "use client";
+0002: 
+0003: import { useEffect, useMemo, useRef, useState } from "react";
+0004: import DOMPurify from "dompurify";
+0005: import { marked } from "marked";
+0006: import { getAuthUsername, streamAiInsights } from "@/lib/api";
+0007: 
+0008: const PURIFY_CONFIG = {
+0009:   ALLOWED_TAGS: ["p", "strong", "em", "ul", "ol", "li", "br", "h1", "h2", "h3"],
+0010:   ALLOWED_ATTR: [],
+0011: };
+0012: 
+0013: interface Props {
+0014:   month: string | null;
+0015:   previousMonth?: string;
+0016:   budget: string;
+0017:   onBudgetChange: (v: string) => void;
+0018:   onUnauthorized?: () => void;
+0019: }
+0020: 
+0021: export const aiInsightCacheKey = (m: string) => {
+0022:   const user = getAuthUsername() ?? "default";
+0023:   return `ai_insight_${user}_${m}`;
+0024: };
+0025: 
+0026: export default function AiInsightPanel({ month, previousMonth, budget, onBudgetChange, onUnauthorized }: Props) {
+0027:   const [loading, setLoading] = useState(false);
+0028:   const [insights, setInsights] = useState<string>("");
+0029:   const [error, setError] = useState<string | null>(null);
+0030:   const abortRef = useRef<AbortController | null>(null);
+0031: 
+0032:   const safeHtml = useMemo(
+0033:     () => (insights ? DOMPurify.sanitize(marked.parse(insights) as string, PURIFY_CONFIG) : ""),
+0034:     [insights],
+0035:   );
+0036: 
+0037:   // 卸载时中断流
+0038:   useEffect(() => {
+0039:     return () => abortRef.current?.abort();
+0040:   }, []);
+0041: 
+0042:   // 切月份：中断流 + 从本地缓存加载该月结果
+0043:   useEffect(() => {
+0044:     abortRef.current?.abort();
+0045:     abortRef.current = null;
+0046:     setError(null);
+0047:     setLoading(false);
+0048:     if (!month) {
+0049:       setInsights("");
+0050:       return;
+0051:     }
+0052:     try {
+0053:       setInsights(localStorage.getItem(aiInsightCacheKey(month)) ?? "");
+0054:     } catch {
+0055:       setInsights("");
+0056:     }
+0057:   }, [month]);
+0058: 
+0059:   async function handleAnalyze() {
+0060:     if (!month) return;
+0061:     abortRef.current?.abort();
+0062:     const ctrl = new AbortController();
+0063:     abortRef.current = ctrl;
+0064: 
+0065:     setLoading(true);
+0066:     setError(null);
+0067:     setInsights("");
+0068: 
+0069:     let collected = "";
+0070:     try {
+0071:       const budgetNum = budget !== "" ? parseFloat(budget) : NaN;
+0072:       const budgetValue = isFinite(budgetNum) && budgetNum > 0 ? budgetNum : undefined;
+0073:       await streamAiInsights(
+0074:         month,
+0075:         {
+0076:           onDelta: (t) => {
+0077:             collected += t;
+0078:             setInsights((prev) => prev + t);
+0079:           },
+0080:           onError: (msg) => setError(msg),
+0081:           signal: ctrl.signal,
+0082:         },
+0083:         budgetValue,
+0084:         previousMonth,
+0085:       );
+0086:       if (collected) {
+0087:         try { localStorage.setItem(aiInsightCacheKey(month), collected); } catch { /* ignore quota */ }
+0088:       }
+0089:     } catch (e: unknown) {
+0090:       if ((e as { name?: string }).name === "AbortError") return;
+0091:       if (e instanceof Error && e.message === "UNAUTHORIZED") { onUnauthorized?.(); return; }
+0092:       setError(e instanceof Error ? e.message : "AI 分析失败");
+0093:     } finally {
+0094:       if (abortRef.current === ctrl) {
+0095:         setLoading(false);
+0096:         abortRef.current = null;
+0097:       }
+0098:     }
+0099:   }
+0100: 
+0101:   return (
+0102:     <div className="rounded-xl bg-card border border-border p-5">
+0103:       <div className="flex items-center justify-between gap-4 mb-4 flex-wrap">
+0104:         <h3 className="text-base font-medium">AI 消费洞察</h3>
+0105:         <div className="flex items-center gap-2">
+0106:           <input
+0107:             type="number"
+0108:             value={budget}
+0109:             onChange={(e) => onBudgetChange(e.target.value)}
+0110:             placeholder="本月预算(选填)"
+0111:             className="w-36 px-3 py-1.5 rounded-lg bg-ink border border-border text-sm focus:border-primary focus:outline-none"
+0112:           />
+0113:           <button
+0114:             onClick={handleAnalyze}
+0115:             disabled={loading || !month}
+0116:             title={
+0117:               !month
+0118:                 ? "请先上传账单"
+0119:                 : loading
+0120:                 ? "正在分析中"
+0121:                 : "调用 AI 生成消费洞察"
+0122:             }
+0123:             className="px-4 py-1.5 rounded-lg bg-primary text-white text-sm font-medium hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed transition"
+0124:           >
+0125:             {loading ? "分析中..." : "AI 分析"}
+0126:           </button>
+0127:         </div>
+0128:       </div>
+0129: 
+0130:       {error && <p className="text-sm text-red-400">{error}</p>}
+0131: 
+0132:       {!insights && !error && !loading && (
+0133:         <p className="text-sm text-gray-600 dark:text-gray-500">
+0134:           点击「AI 分析」让大模型生成消费洞察。建议填写预算以获得更准的诊断。
+0135:         </p>
+0136:       )}
+0137: 
+0138:       {(insights || loading) && (
+0139:         <div className="text-sm leading-relaxed text-gray-800 dark:text-gray-200 [&_strong]:font-semibold [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:mb-1 [&_p]:mb-3 [&_h1]:text-base [&_h1]:font-semibold [&_h2]:text-base [&_h2]:font-semibold [&_h3]:text-sm [&_h3]:font-semibold">
+0140:           {/* eslint-disable-next-line react/no-danger */}
+0141:           <div dangerouslySetInnerHTML={{ __html: safeHtml }} />
+0142:           {loading && <span className="inline-block w-2 h-4 ml-0.5 bg-primary/70 animate-pulse align-middle" />}
+0143:         </div>
+0144:       )}
+0145:     </div>
+0146:   );
+0147: }
+
+// ===== 文件：frontend/src/components/CategoryRulesModal.tsx =====
+0001: "use client";
+0002: 
+0003: import { useEffect, useState } from "react";
+0004: import { loadRules, saveRules, type CategoryRule } from "@/lib/categoryRules";
+0005: 
+0006: interface Props {
+0007:   open: boolean;
+0008:   onClose: () => void;
+0009:   onRulesChange: () => void;
+0010: }
+0011: 
+0012: export default function CategoryRulesModal({ open, onClose, onRulesChange }: Props) {
+0013:   const [rules, setRules] = useState<CategoryRule[]>([]);
+0014:   const [keyword, setKeyword] = useState("");
+0015:   const [category, setCategory] = useState("");
+0016:   const [editingId, setEditingId] = useState<string | null>(null);
+0017: 
+0018:   useEffect(() => {
+0019:     if (open) setRules(loadRules());
+0020:   }, [open]);
+0021: 
+0022:   function resetForm() {
+0023:     setKeyword("");
+0024:     setCategory("");
+0025:     setEditingId(null);
+0026:   }
+0027: 
+0028:   function saveRule() {
+0029:     if (!keyword.trim() || !category.trim()) return;
+0030:     const updated = editingId
+0031:       ? rules.map((r) =>
+0032:           r.id === editingId ? { ...r, keyword: keyword.trim(), category: category.trim() } : r
+0033:         )
+0034:       : [...rules, { id: crypto.randomUUID(), keyword: keyword.trim(), category: category.trim() }];
+0035:     setRules(updated);
+0036:     saveRules(updated);
+0037:     resetForm();
+0038:     onRulesChange();
+0039:   }
+0040: 
+0041:   function startEdit(r: CategoryRule) {
+0042:     setEditingId(r.id);
+0043:     setKeyword(r.keyword);
+0044:     setCategory(r.category);
+0045:   }
+0046: 
+0047:   function deleteRule(id: string) {
+0048:     if (editingId === id) resetForm();
+0049:     const updated = rules.filter((r) => r.id !== id);
+0050:     setRules(updated);
+0051:     saveRules(updated);
+0052:     onRulesChange();
+0053:   }
+0054: 
+0055:   function exportRules() {
+0056:     const blob = new Blob([JSON.stringify(rules, null, 2)], { type: "application/json" });
+0057:     const url = URL.createObjectURL(blob);
+0058:     const a = document.createElement("a");
+0059:     a.href = url;
+0060:     a.download = "category_rules.json";
+0061:     a.click();
+0062:     setTimeout(() => URL.revokeObjectURL(url), 1000);
+0063:   }
+0064: 
+0065:   function importRules(e: React.ChangeEvent<HTMLInputElement>) {
+0066:     const file = e.target.files?.[0];
+0067:     if (!file) return;
+0068:     const reader = new FileReader();
+0069:     reader.onload = (ev) => {
+0070:       try {
+0071:         const raw: unknown = JSON.parse(ev.target?.result as string);
+0072:         if (!Array.isArray(raw)) { alert("文件格式错误：根节点应为数组"); return; }
+0073:         const valid = raw.filter(
+0074:           (r): r is CategoryRule =>
+0075:             typeof r === "object" && r !== null &&
+0076:             typeof (r as Record<string, unknown>).keyword === "string" &&
+0077:             typeof (r as Record<string, unknown>).category === "string",
+0078:         ).map((r) => ({ ...r, id: crypto.randomUUID() } as CategoryRule));
+0079:         const merged = [...rules, ...valid.filter((v) => !rules.some((r) => r.keyword === v.keyword))];
+0080:         setRules(merged);
+0081:         saveRules(merged);
+0082:         onRulesChange();
+0083:       } catch {
+0084:         alert("解析失败，请确认是合法的 JSON 文件");
+0085:       }
+0086:       e.target.value = "";
+0087:     };
+0088:     reader.readAsText(file);
+0089:   }
+0090: 
+0091:   if (!open) return null;
+0092: 
+0093:   return (
+0094:     <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
+0095:       <div className="rounded-xl bg-card border border-border w-full max-w-md p-6 shadow-xl">
+0096:         <div className="flex items-center justify-between mb-3">
+0097:           <h3 className="text-base font-medium">自定义分类规则</h3>
+0098:           <button
+0099:             type="button"
+0100:             onClick={onClose}
+0101:             className="text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200 transition-colors"
+0102:           >
+0103:             ✕
+0104:           </button>
+0105:         </div>
+0106: 
+0107:         <p className="text-xs text-gray-600 dark:text-gray-400 mb-4">
+0108:           关键词匹配交易方或商品名称，命中时覆盖原始分类，存储在本地。
+0109:         </p>
+0110: 
+0111:         <div className="flex gap-2 mb-4">
+0112:           <input
+0113:             value={keyword}
+0114:             onChange={(e) => setKeyword(e.target.value)}
+0115:             placeholder="关键词（如：美团）"
+0116:             className="flex-1 px-3 py-1.5 rounded-lg bg-ink border border-border text-sm focus:border-primary focus:outline-none"
+0117:           />
+0118:           <input
+0119:             value={category}
+0120:             onChange={(e) => setCategory(e.target.value)}
+0121:             placeholder="分类（如：餐饮）"
+0122:             onKeyDown={(e) => e.key === "Enter" && saveRule()}
+0123:             className="w-28 px-3 py-1.5 rounded-lg bg-ink border border-border text-sm focus:border-primary focus:outline-none"
+0124:           />
+0125:           <button
+0126:             type="button"
+0127:             onClick={saveRule}
+0128:             disabled={!keyword.trim() || !category.trim()}
+0129:             className="px-3 py-1.5 rounded-lg bg-primary text-white text-sm font-medium hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed transition"
+0130:           >
+0131:             {editingId ? "保存" : "添加"}
+0132:           </button>
+0133:           {editingId && (
+0134:             <button
+0135:               type="button"
+0136:               onClick={resetForm}
+0137:               className="px-2 py-1.5 rounded-lg border border-border text-xs text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 transition-colors"
+0138:             >
+0139:               取消
+0140:             </button>
+0141:           )}
+0142:         </div>
+0143: 
+0144:         {rules.length === 0 ? (
+0145:           <p className="text-sm text-center text-gray-600 dark:text-gray-500 py-6">暂无规则</p>
+0146:         ) : (
+0147:           <div className="space-y-1.5 max-h-64 overflow-y-auto">
+0148:             {rules.map((r) => (
+0149:               <div
+0150:                 key={r.id}
+0151:                 className={`flex items-center justify-between py-2 px-3 rounded-lg border text-sm transition-colors ${
+0152:                   editingId === r.id
+0153:                     ? "border-primary/60 bg-primary/5"
+0154:                     : "bg-ink border-border"
+0155:                 }`}
+0156:               >
+0157:                 <span>
+0158:                   <span className="text-gray-600 dark:text-gray-400">含 </span>
+0159:                   <strong className="font-medium">{r.keyword}</strong>
+0160:                   <span className="text-gray-600 dark:text-gray-400"> → </span>
+0161:                   {r.category}
+0162:                 </span>
+0163:                 <div className="flex items-center gap-1.5 ml-3">
+0164:                   <button
+0165:                     type="button"
+0166:                     onClick={() => startEdit(r)}
+0167:                     className="text-gray-400 hover:text-primary transition-colors text-xs"
+0168:                     title="编辑"
+0169:                   >
+0170:                     ✎
+0171:                   </button>
+0172:                   <button
+0173:                     type="button"
+0174:                     onClick={() => deleteRule(r.id)}
+0175:                     className="text-gray-400 hover:text-red-400 transition-colors"
+0176:                     title="删除"
+0177:                   >
+0178:                     ✕
+0179:                   </button>
+0180:                 </div>
+0181:               </div>
+0182:             ))}
+0183:           </div>
+0184:         )}
+0185: 
+0186:         <div className="flex gap-2 mt-4 pt-4 border-t border-border">
+0187:           <button
+0188:             type="button"
+0189:             onClick={exportRules}
+0190:             disabled={rules.length === 0}
+0191:             className="flex-1 px-3 py-1.5 rounded-lg border border-border bg-card text-xs text-gray-600 dark:text-gray-400 hover:border-primary/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+0192:           >
+0193:             导出规则
+0194:           </button>
+0195:           <label className="flex-1 px-3 py-1.5 rounded-lg border border-border bg-card text-xs text-gray-600 dark:text-gray-400 hover:border-primary/60 cursor-pointer transition-colors text-center">
+0196:             导入规则
+0197:             <input type="file" accept=".json" className="hidden" onChange={importRules} />
+0198:           </label>
+0199:         </div>
+0200:       </div>
+0201:     </div>
+0202:   );
+0203: }
+
+// ===== 文件：frontend/src/components/RecordTable.tsx =====
+0001: "use client";
+0002: 
+0003: import { useState } from "react";
+0004: import type { BillRecord } from "@/types/bill";
+0005: 
+0006: interface Props {
+0007:   records: BillRecord[];
+0008:   loading?: boolean;
+0009: }
+0010: 
+0011: const PAGE_SIZE = 50;
+0012: 
+0013: export default function RecordTable({ records, loading }: Props) {
+0014:   const [page, setPage] = useState(0);
+0015: 
+0016:   const totalPages = Math.ceil(records.length / PAGE_SIZE);
+0017:   const start = page * PAGE_SIZE;
+0018:   const pageRows = records.slice(start, start + PAGE_SIZE);
+0019: 
+0020:   if (loading) {
+0021:     return (
+0022:       <div className="rounded-xl bg-card border border-border p-5 text-center text-sm text-gray-500 dark:text-gray-400">
+0023:         加载中…
+0024:       </div>
+0025:     );
+0026:   }
+0027: 
+0028:   if (records.length === 0) {
+0029:     return (
+0030:       <div className="rounded-xl bg-card border border-border p-5 text-center text-sm text-gray-500 dark:text-gray-400">
+0031:         无匹配记录
+0032:       </div>
+0033:     );
+0034:   }
+0035: 
+0036:   return (
+0037:     <div className="rounded-xl bg-card border border-border overflow-hidden">
+0038:       <div className="px-4 py-3 border-b border-border flex items-center justify-between">
+0039:         <span className="text-sm font-medium">明细记录</span>
+0040:         <span className="text-xs text-gray-500 dark:text-gray-400">{records.length} 条</span>
+0041:       </div>
+0042: 
+0043:       <div className="overflow-x-auto overscroll-x-contain">
+0044:         <p className="sm:hidden px-3 pt-2 pb-0 text-[10px] text-gray-400 dark:text-gray-500">
+0045:           ← 左右滑动查看更多 →
+0046:         </p>
+0047:         <table className="w-full text-xs min-w-[560px]">
+0048:           <thead className="sticky top-0 z-10">
+0049:             <tr className="border-b border-border bg-card">
+0050:               <th className="px-3 py-2 text-left text-gray-500 dark:text-gray-400 font-medium whitespace-nowrap">时间</th>
+0051:               <th className="px-3 py-2 text-left text-gray-500 dark:text-gray-400 font-medium whitespace-nowrap">收/支</th>
+0052:               <th className="px-3 py-2 text-right text-gray-500 dark:text-gray-400 font-medium whitespace-nowrap">金额</th>
+0053:               <th className="px-3 py-2 text-left text-gray-500 dark:text-gray-400 font-medium whitespace-nowrap">分类</th>
+0054:               <th className="px-3 py-2 text-left text-gray-500 dark:text-gray-400 font-medium whitespace-nowrap">交易对方</th>
+0055:               <th className="px-3 py-2 text-left text-gray-500 dark:text-gray-400 font-medium whitespace-nowrap">商品说明</th>
+0056:             </tr>
+0057:           </thead>
+0058:           <tbody className="divide-y divide-border/50">
+0059:             {pageRows.map((r, i) => {
+0060:               const isExpense = r.income_or_expense === "支出";
+0061:               const cat = r.ai_category || r.category || "—";
+0062:               const time = r.transaction_time ? String(r.transaction_time).slice(0, 16).replace("T", " ") : "—";
+0063:               return (
+0064:                 <tr key={r.order_id ?? `${start + i}`} className="hover:bg-ink/40 transition-colors">
+0065:                   <td className="px-3 py-1.5 text-gray-500 dark:text-gray-400 whitespace-nowrap">{time}</td>
+0066:                   <td className="px-3 py-1.5 whitespace-nowrap">
+0067:                     <span className={isExpense ? "text-red-500" : "text-emerald-500"}>
+0068:                       {r.income_or_expense ?? "—"}
+0069:                     </span>
+0070:                   </td>
+0071:                   <td className={`px-3 py-1.5 text-right font-mono whitespace-nowrap ${isExpense ? "text-red-500" : "text-emerald-500"}`}>
+0072:                     {isExpense ? "-" : "+"}{r.amount?.toFixed(2) ?? "—"}
+0073:                   </td>
+0074:                   <td className="px-3 py-1.5 whitespace-nowrap">
+0075:                     <span className="px-1.5 py-0.5 rounded bg-primary/10 text-primary text-[11px]">
+0076:                       {cat}
+0077:                     </span>
+0078:                   </td>
+0079:                   <td className="px-3 py-1.5 max-w-[120px] truncate" title={r.counterparty ?? undefined}>{r.counterparty || "—"}</td>
+0080:                   <td className="px-3 py-1.5 max-w-[200px] truncate text-gray-500 dark:text-gray-400" title={r.product ?? undefined}>{r.product || "—"}</td>
+0081:                 </tr>
+0082:               );
+0083:             })}
+0084:           </tbody>
+0085:         </table>
+0086:       </div>
+0087: 
+0088:       {totalPages > 1 && (
+0089:         <div className="px-4 py-2.5 border-t border-border flex items-center justify-between text-xs text-gray-500 dark:text-gray-400">
+0090:           <span>第 {page + 1} / {totalPages} 页</span>
+0091:           <div className="flex gap-1.5">
+0092:             <button
+0093:               type="button"
+0094:               disabled={page === 0}
+0095:               onClick={() => setPage((p) => p - 1)}
+0096:               className="px-2 py-1 rounded border border-border hover:border-primary/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+0097:             >
+0098:               上一页
+0099:             </button>
+0100:             <button
+0101:               type="button"
+0102:               disabled={page >= totalPages - 1}
+0103:               onClick={() => setPage((p) => p + 1)}
+0104:               className="px-2 py-1 rounded border border-border hover:border-primary/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+0105:             >
+0106:               下一页
+0107:             </button>
+0108:           </div>
+0109:         </div>
+0110:       )}
+0111:     </div>
+0112:   );
+0113: }
+
+// ===== 文件：frontend/src/components/MonthlyTrendChart.tsx =====
+0001: "use client";
+0002: 
+0003: import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend, CartesianGrid } from "recharts";
+0004: import type { BillRecord } from "@/types/bill";
+0005: import { useMemo } from "react";
+0006: import { useTheme } from "./ThemeProvider";
+0007: 
+0008: interface Props {
+0009:   records: BillRecord[];
+0010:   loading?: boolean;
+0011: }
+0012: 
+0013: interface DayPoint {
+0014:   date: string;
+0015:   income: number;
+0016:   expense: number;
+0017: }
+0018: 
+0019: export default function MonthlyTrendChart({ records, loading }: Props) {
+0020:   const { isDark } = useTheme();
+0021: 
+0022:   const gridStroke    = isDark ? "#1f2330" : "#e2e8f0";
+0023:   const axisStroke    = isDark ? "#6b7280" : "#94a3b8";
+0024:   const tooltipBg     = isDark ? "#13161d" : "#ffffff";
+0025:   const tooltipBorder = isDark ? "#1f2330" : "#e2e8f0";
+0026:   const tooltipColor  = isDark ? "#e5e7eb" : "#111827";
+0027: 
+0028:   // records 已是单月数据，直接按"日"聚合即可
+0029:   const data = useMemo<DayPoint[]>(() => {
+0030:     const map = new Map<string, DayPoint>();
+0031:     for (const r of records) {
+0032:       if (!r.transaction_time) continue;
+0033:       const day = r.transaction_time.slice(0, 10);
+0034:       const point = map.get(day) ?? { date: day, income: 0, expense: 0 };
+0035:       const amt = Number(r.amount) || 0;
+0036:       if (r.income_or_expense === "支出") point.expense += amt;
+0037:       else if (r.income_or_expense === "收入") point.income += amt;
+0038:       map.set(day, point);
+0039:     }
+0040:     return Array.from(map.values())
+0041:       .sort((a, b) => a.date.localeCompare(b.date))
+0042:       .map((p) => ({ ...p, income: +p.income.toFixed(2), expense: +p.expense.toFixed(2) }));
+0043:   }, [records]);
+0044: 
+0045:   if (loading) {
+0046:     return (
+0047:       <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-600 dark:text-gray-500">
+0048:         <span className="animate-pulse">加载中…</span>
+0049:       </div>
+0050:     );
+0051:   }
+0052: 
+0053:   if (data.length === 0) {
+0054:     return (
+0055:       <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-600 dark:text-gray-500">
+0056:         暂无趋势数据
+0057:       </div>
+0058:     );
+0059:   }
+0060: 
+0061:   return (
+0062:     <div className="rounded-xl bg-card border border-border p-5">
+0063:       <h3 className="text-base font-medium mb-4">每日收支趋势</h3>
+0064:       <div className="h-72">
+0065:         <ResponsiveContainer width="100%" height="100%">
+0066:           <BarChart data={data}>
+0067:             <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
+0068:             <XAxis dataKey="date" stroke={axisStroke} fontSize={11} />
+0069:             <YAxis stroke={axisStroke} fontSize={11} />
+0070:             <Tooltip
+0071:               contentStyle={{
+0072:                 backgroundColor: tooltipBg,
+0073:                 border: `1px solid ${tooltipBorder}`,
+0074:                 borderRadius: "8px",
+0075:                 color: tooltipColor,
+0076:               }}
+0077:               formatter={(v: number) => `¥${v.toFixed(2)}`}
+0078:             />
+0079:             <Legend wrapperStyle={{ fontSize: "12px" }} />
+0080:             <Bar dataKey="income" name="收入" fill="#10b981" radius={[4, 4, 0, 0]} />
+0081:             <Bar dataKey="expense" name="支出" fill="#ef4444" radius={[4, 4, 0, 0]} />
+0082:           </BarChart>
+0083:         </ResponsiveContainer>
+0084:       </div>
+0085:     </div>
+0086:   );
+0087: }
+
+// ===== 文件：frontend/src/components/CategoryPieChart.tsx =====
+0001: "use client";
+0002: 
+0003: import { useMemo } from "react";
+0004: import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, Legend } from "recharts";
+0005: import { useTheme } from "./ThemeProvider";
+0006: 
+0007: interface Props {
+0008:   data: Record<string, number>;
+0009: }
+0010: 
+0011: const COLORS = [
+0012:   "#6366f1", "#22d3ee", "#f59e0b", "#ec4899", "#10b981",
+0013:   "#a855f7", "#ef4444", "#84cc16", "#0ea5e9", "#f97316",
+0014: ];
+0015: const MAX_SLICES = 10;
+0016: 
+0017: export default function CategoryPieChart({ data }: Props) {
+0018:   const { isDark } = useTheme();
+0019: 
+0020:   const tooltipBg     = isDark ? "#13161d" : "#ffffff";
+0021:   const tooltipBorder = isDark ? "#1f2330" : "#e2e8f0";
+0022:   const tooltipColor  = isDark ? "#e5e7eb" : "#111827";
+0023: 
+0024:   const { chartData, total } = useMemo(() => {
+0025:     const arr = Object.entries(data)
+0026:       .map(([name, value]) => ({ name, value }))
+0027:       .sort((a, b) => b.value - a.value);
+0028:     const sum = arr.reduce((s, d) => s + d.value, 0) || 1;
+0029: 
+0030:     if (arr.length <= MAX_SLICES) return { chartData: arr, total: sum };
+0031: 
+0032:     const top = arr.slice(0, MAX_SLICES - 1);
+0033:     const otherValue = arr.slice(MAX_SLICES - 1).reduce((s, d) => s + d.value, 0);
+0034:     return {
+0035:       chartData: [...top, { name: "其他", value: Math.round(otherValue * 100) / 100 }],
+0036:       total: sum,
+0037:     };
+0038:   }, [data]);
+0039: 
+0040:   if (chartData.length === 0) {
+0041:     return (
+0042:       <div className="rounded-xl bg-card border border-border p-5 h-80 flex items-center justify-center text-gray-600 dark:text-gray-500">
+0043:         暂无支出数据
+0044:       </div>
+0045:     );
+0046:   }
+0047: 
+0048:   return (
+0049:     <div className="rounded-xl bg-card border border-border p-5">
+0050:       <h3 className="text-base font-medium mb-4">分类占比</h3>
+0051:       <div className="h-72">
+0052:         <ResponsiveContainer width="100%" height="100%">
+0053:           <PieChart>
+0054:             <Pie
+0055:               data={chartData}
+0056:               dataKey="value"
+0057:               nameKey="name"
+0058:               cx="50%"
+0059:               cy="50%"
+0060:               outerRadius={90}
+0061:               innerRadius={50}
+0062:               paddingAngle={2}
+0063:             >
+0064:               {chartData.map((_, i) => (
+0065:                 <Cell key={i} fill={COLORS[i % COLORS.length]} />
+0066:               ))}
+0067:             </Pie>
+0068:             <Tooltip
+0069:               contentStyle={{
+0070:                 backgroundColor: tooltipBg,
+0071:                 border: `1px solid ${tooltipBorder}`,
+0072:                 borderRadius: "8px",
+0073:                 color: tooltipColor,
+0074:               }}
+0075:               formatter={(v: number) => `¥${v.toFixed(2)} (${((v / total) * 100).toFixed(1)}%)`}
+0076:             />
+0077:             <Legend wrapperStyle={{ fontSize: "12px" }} />
+0078:           </PieChart>
+0079:         </ResponsiveContainer>
+0080:       </div>
+0081:     </div>
+0082:   );
+0083: }
+
+// ===== 文件：frontend/src/lib/categoryRules.ts =====
+0001: import type { BillRecord } from "@/types/bill";
+0002: 
+0003: export interface CategoryRule {
+0004:   id: string;
+0005:   keyword: string;
+0006:   category: string;
+0007: }
+0008: 
+0009: const STORAGE_KEY = "finance_category_rules";
+0010: 
+0011: function isValidRule(obj: unknown): obj is CategoryRule {
+0012:   if (typeof obj !== "object" || obj === null) return false;
+0013:   const r = obj as Record<string, unknown>;
+0014:   return typeof r.id === "string" && typeof r.keyword === "string" && typeof r.category === "string";
+0015: }
+0016: 
+0017: export function loadRules(): CategoryRule[] {
+0018:   if (typeof window === "undefined") return [];
+0019:   try {
+0020:     const raw: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+0021:     if (!Array.isArray(raw)) return [];
+0022:     return raw.filter(isValidRule);
+0023:   } catch {
+0024:     return [];
+0025:   }
+0026: }
+0027: 
+0028: export function saveRules(rules: CategoryRule[]): void {
+0029:   localStorage.setItem(STORAGE_KEY, JSON.stringify(rules));
+0030: }
+0031: 
+0032: export function applyRules(records: BillRecord[], rules: CategoryRule[]): BillRecord[] {
+0033:   if (rules.length === 0) return records;
+0034:   return records.map((r) => {
+0035:     const text = `${r.counterparty ?? ""} ${r.product ?? ""}`.toLowerCase();
+0036:     const match = rules.find((rule) => text.includes(rule.keyword.toLowerCase()));
+0037:     return match ? { ...r, ai_category: match.category } : r;
+0038:   });
+0039: }
+
+// ===== 文件：frontend/src/types/bill.ts =====
+0001: export interface BillRecord {
+0002:   transaction_time: string;
+0003:   income_or_expense: "收入" | "支出" | "不计收支";
+0004:   amount: number;
+0005:   category?: string | null;
+0006:   counterparty?: string | null;
+0007:   product?: string | null;
+0008:   payment_method?: string | null;
+0009:   status?: string | null;
+0010:   order_id?: string | null;
+0011:   merchant_order_id?: string | null;
+0012:   note?: string | null;
+0013:   ai_category?: string | null;
+0014: }
+0015: 
+0016: export interface BillSummary {
+0017:   total_income: number;
+0018:   total_expense: number;
+0019:   net: number;
+0020:   record_count: number;
+0021:   by_category: Record<string, number>;
+0022:   date_range_start?: string;
+0023:   date_range_end?: string;
+0024: }
+
+// ===== 文件：backend/main.py =====
+0001: # load_dotenv() must run before any os.getenv() calls — E402 is intentional here
+0002: # ruff: noqa: E402
+0003: from dotenv import load_dotenv
+0004: 
+0005: load_dotenv()
+0006: 
+0007: import logging
+0008: import os
+0009: import sys
+0010: import time
+0011: import uuid
+0012: from contextlib import asynccontextmanager
+0013: 
+0014: from fastapi import FastAPI
+0015: from fastapi.middleware.cors import CORSMiddleware
+0016: from slowapi import _rate_limit_exceeded_handler
+0017: from slowapi.errors import RateLimitExceeded
+0018: from starlette.middleware.base import BaseHTTPMiddleware
+0019: 
+0020: from app.db import init_db
+0021: from app.rate_limit import limiter
+0022: from app.routers import analysis, bills, health
+0023: from app.routers import auth
+0024: 
+0025: # 云部署只输出 stdout（平台负责收集）；本地开发可设 LOG_FILE=app.log 同时落文件
+0026: _log_level = os.getenv("LOG_LEVEL", "INFO").upper()
+0027: _handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
+0028: if _log_file := os.getenv("LOG_FILE"):
+0029:     from logging.handlers import RotatingFileHandler
+0030:     _handlers.append(RotatingFileHandler(_log_file, maxBytes=2_000_000, backupCount=3, encoding="utf-8"))
+0031: logging.basicConfig(
+0032:     level=_log_level,
+0033:     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+0034:     handlers=_handlers,
+0035: )
+0036: 
+0037: 
+0038: _req_log = logging.getLogger("app.request")
+0039: 
+0040: 
+0041: class _RequestLogMiddleware(BaseHTTPMiddleware):
+0042:     """每次 HTTP 请求记录 method / path / status / 耗时，并在响应头注入 X-Request-ID。"""
+0043: 
+0044:     async def dispatch(self, request, call_next):
+0045:         req_id = uuid.uuid4().hex[:8]
+0046:         t0 = time.monotonic()
+0047:         response = None
+0048:         try:
+0049:             response = await call_next(request)
+0050:             response.headers["X-Request-ID"] = req_id
+0051:             return response
+0052:         finally:
+0053:             status = response.status_code if response else 500
+0054:             ms = round((time.monotonic() - t0) * 1000)
+0055:             # 健康检查轮询频繁，降到 DEBUG 避免淹没日志
+0056:             level = logging.DEBUG if request.url.path == "/api/health" else logging.INFO
+0057:             _req_log.log(level, "%s %s %d %dms rid=%s", request.method, request.url.path, status, ms, req_id)
+0058: 
+0059: 
+0060: @asynccontextmanager
+0061: async def lifespan(_app: FastAPI):
+0062:     _secret = os.getenv("SECRET_KEY", "")
+0063:     if not _secret or _secret.startswith("CHANGE_ME"):
+0064:         raise RuntimeError(
+0065:             "SECRET_KEY 未设置或使用了默认占位符，请在 .env / Secret 中配置随机密钥。"
+0066:             " 生成命令: python -c \"import secrets; print(secrets.token_hex(32))\""
+0067:         )
+0068:     init_db()
+0069:     yield
+0070: 
+0071: 
+0072: app = FastAPI(
+0073:     title="Finance Analyzer API",
+0074:     version="0.2.0",
+0075:     lifespan=lifespan,
+0076: )
+0077: 
+0078: # 限流:in-memory bucket,单机够用;部署多副本时换 Redis backend
+0079: app.state.limiter = limiter
+0080: app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+0081: 
+0082: # 生产部署：FRONTEND_URL 设为前端公网域名（如 https://xxx.cloud.sealos.io）
+0083: # 多个域名用逗号分隔：FRONTEND_URL=https://a.com,https://b.com
+0084: _origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
+0085: for _url in os.getenv("FRONTEND_URL", "").split(","):
+0086:     if _url := _url.strip().rstrip("/"):
+0087:         _origins.append(_url)
+0088: 
+0089: # CORS_ORIGIN_REGEX 可用于通配：如 Sealos 的 *.cloud.sealos.io
+0090: # 默认同时放行常见私有网段(RFC1918)，方便局域网访问
+0091: _DEFAULT_LAN_REGEX = (
+0092:     r"^http://(192\.168|10|172\.(1[6-9]|2\d|3[0-1]))(\.\d{1,3}){2}:3000$"
+0093: )
+0094: _lan_regex = os.getenv("CORS_ORIGIN_REGEX", _DEFAULT_LAN_REGEX)
+0095: 
+0096: app.add_middleware(_RequestLogMiddleware)
+0097: 
+0098: app.add_middleware(
+0099:     CORSMiddleware,
+0100:     allow_origins=_origins,
+0101:     allow_origin_regex=_lan_regex,
+0102:     allow_credentials=True,
+0103:     allow_methods=["*"],
+0104:     allow_headers=["*"],
+0105: )
+0106: 
+0107: app.include_router(health.router, prefix="/api", tags=["health"])
+0108: app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
+0109: app.include_router(bills.router, prefix="/api/bills", tags=["bills"])
+0110: app.include_router(analysis.router, prefix="/api/analysis", tags=["analysis"])
+
+// ===== 文件：backend/app/routers/auth.py =====
+0001: from datetime import UTC, datetime, timedelta
+0002: 
+0003: from fastapi import APIRouter, Depends, HTTPException, Request
+0004: from fastapi.security import OAuth2PasswordRequestForm
+0005: from jose import jwt
+0006: from passlib.context import CryptContext
+0007: from pydantic import BaseModel
+0008: from sqlalchemy import select
+0009: from sqlalchemy.orm import Session
+0010: 
+0011: from app.db import get_session
+0012: from app.dependencies import ALGORITHM, SECRET_KEY, get_current_user
+0013: from app.models.db_models import UserORM
+0014: from app.rate_limit import limiter
+0015: 
+0016: ACCESS_TOKEN_EXPIRE_DAYS = 30
+0017: _pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
+0018: 
+0019: router = APIRouter()
+0020: 
+0021: 
+0022: def _create_token(user_id: int) -> str:
+0023:     expire = datetime.now(UTC) + timedelta(days=ACCESS_TOKEN_EXPIRE_DAYS)
+0024:     return jwt.encode({"sub": str(user_id), "exp": expire}, SECRET_KEY, algorithm=ALGORITHM)
+0025: 
+0026: 
+0027: class RegisterRequest(BaseModel):
+0028:     username: str
+0029:     password: str
+0030: 
+0031: 
+0032: @router.post("/register")
+0033: @limiter.limit("5/hour")
+0034: def register(request: Request, req: RegisterRequest, session: Session = Depends(get_session)):
+0035:     if len(req.username) < 2 or len(req.username) > 32:
+0036:         raise HTTPException(status_code=400, detail="用户名长度 2-32 个字符")
+0037:     if len(req.password) < 6:
+0038:         raise HTTPException(status_code=400, detail="密码至少 6 位")
+0039:     existing = session.execute(
+0040:         select(UserORM).where(UserORM.username == req.username)
+0041:     ).scalar_one_or_none()
+0042:     if existing:
+0043:         raise HTTPException(status_code=400, detail="用户名已存在")
+0044:     user = UserORM(username=req.username, hashed_password=_pwd.hash(req.password))
+0045:     session.add(user)
+0046:     session.commit()
+0047:     session.refresh(user)
+0048:     return {"access_token": _create_token(user.id), "token_type": "bearer", "username": user.username}
+0049: 
+0050: 
+0051: @router.post("/login")
+0052: @limiter.limit("10/minute")
+0053: def login(request: Request, form: OAuth2PasswordRequestForm = Depends(), session: Session = Depends(get_session)):
+0054:     user = session.execute(
+0055:         select(UserORM).where(UserORM.username == form.username)
+0056:     ).scalar_one_or_none()
+0057:     if not user or not _pwd.verify(form.password, user.hashed_password):
+0058:         raise HTTPException(status_code=401, detail="用户名或密码错误")
+0059:     return {"access_token": _create_token(user.id), "token_type": "bearer", "username": user.username}
+0060: 
+0061: 
+0062: @router.get("/me")
+0063: def me(current_user: UserORM = Depends(get_current_user)):
+0064:     return {"username": current_user.username, "id": current_user.id}
+
+// ===== 文件：backend/app/routers/bills.py =====
+0001: import logging
+0002: import re
+0003: 
+0004: from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+0005: from pydantic import BaseModel
+0006: from sqlalchemy.orm import Session
+0007: 
+0008: from app.db import get_session
+0009: from app.dependencies import get_current_user
+0010: from app.models.db_models import UserORM
+0011: from app.rate_limit import limiter
+0012: from app.services import storage
+0013: from app.services.csv_parser import parse_alipay_csv
+0014: from app.services.wechat_parser import parse_wechat_excel
+0015: 
+0016: logger = logging.getLogger(__name__)
+0017: router = APIRouter()
+0018: 
+0019: MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5MB
+0020: 
+0021: _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+0022: 
+0023: 
+0024: def valid_month(month: str) -> str:
+0025:     if not _MONTH_RE.match(month or ""):
+0026:         raise HTTPException(status_code=400, detail="month 参数格式应为 YYYY-MM")
+0027:     return month
+0028: 
+0029: 
+0030: def _dispatch_parser(filename: str, content: bytes):
+0031:     name = (filename or "").lower()
+0032:     if name.endswith(".csv"):
+0033:         return parse_alipay_csv(content)
+0034:     if name.endswith(".xlsx") or name.endswith(".xls"):
+0035:         return parse_wechat_excel(content)
+0036:     raise HTTPException(status_code=400, detail="仅支持 CSV (支付宝) 或 XLSX (微信)")
+0037: 
+0038: 
+0039: async def _read_and_parse(file: UploadFile) -> list[dict]:
+0040:     chunks: list[bytes] = []
+0041:     total = 0
+0042:     while True:
+0043:         chunk = await file.read(65536)
+0044:         if not chunk:
+0045:             break
+0046:         total += len(chunk)
+0047:         if total > MAX_UPLOAD_BYTES:
+0048:             raise HTTPException(
+0049:                 status_code=413,
+0050:                 detail=f"文件超过 {MAX_UPLOAD_BYTES // 1024 // 1024}MB 限制",
+0051:             )
+0052:         chunks.append(chunk)
+0053:     content = b"".join(chunks)
+0054:     try:
+0055:         return _dispatch_parser(file.filename, content)
+0056:     except HTTPException:
+0057:         raise
+0058:     except Exception as exc:
+0059:         logger.exception("解析账单失败 filename=%s size=%d", file.filename, len(content))
+0060:         raise HTTPException(
+0061:             status_code=422,
+0062:             detail="账单格式无法识别,请确认是支付宝原始 CSV 或微信原始 XLSX(未修改过表头)",
+0063:         ) from exc
+0064: 
+0065: 
+0066: @router.post("/parse")
+0067: @limiter.limit("20/minute")
+0068: async def parse_bill(
+0069:     request: Request,
+0070:     file: UploadFile = File(...),
+0071:     current_user: UserORM = Depends(get_current_user),
+0072: ):
+0073:     """仅解析,不入库。用于即时预览。"""
+0074:     return {"records": await _read_and_parse(file)}
+0075: 
+0076: 
+0077: @router.post("/import")
+0078: @limiter.limit("20/minute")
+0079: async def import_bill(
+0080:     request: Request,
+0081:     file: UploadFile = File(...),
+0082:     session: Session = Depends(get_session),
+0083:     current_user: UserORM = Depends(get_current_user),
+0084: ):
+0085:     records = await _read_and_parse(file)
+0086:     try:
+0087:         stats = storage.import_records(session, records, current_user.id)
+0088:     except Exception as exc:
+0089:         logger.exception("入库失败 filename=%s", file.filename)
+0090:         raise HTTPException(status_code=500, detail="入库失败,请稍后重试") from exc
+0091:     return stats
+0092: 
+0093: 
+0094: @router.get("/months")
+0095: @limiter.limit("60/minute")
+0096: def list_months(
+0097:     request: Request,
+0098:     session: Session = Depends(get_session),
+0099:     current_user: UserORM = Depends(get_current_user),
+0100: ):
+0101:     return {"months": storage.list_months(session, current_user.id)}
+0102: 
+0103: 
+0104: @router.get("/records")
+0105: @limiter.limit("60/minute")
+0106: def get_records_by_month(
+0107:     request: Request,
+0108:     month: str = Depends(valid_month),
+0109:     limit: int | None = None,
+0110:     offset: int = 0,
+0111:     session: Session = Depends(get_session),
+0112:     current_user: UserORM = Depends(get_current_user),
+0113: ):
+0114:     if limit is not None and (limit < 1 or limit > 1000):
+0115:         raise HTTPException(status_code=400, detail="limit 取值范围 1-1000")
+0116:     if offset < 0:
+0117:         raise HTTPException(status_code=400, detail="offset 不能为负")
+0118:     records = storage.query_by_month(session, month, current_user.id, limit=limit, offset=offset)
+0119:     payload = {"month": month, "records": records}
+0120:     if limit is not None:
+0121:         payload["total"] = storage.count_by_month(session, month, current_user.id)
+0122:         payload["limit"] = limit
+0123:         payload["offset"] = offset
+0124:     return payload
+0125: 
+0126: 
+0127: @router.get("/summary")
+0128: @limiter.limit("60/minute")
+0129: def get_summary_by_month(
+0130:     request: Request,
+0131:     month: str = Depends(valid_month),
+0132:     session: Session = Depends(get_session),
+0133:     current_user: UserORM = Depends(get_current_user),
+0134: ):
+0135:     return {"month": month, "summary": storage.compute_summary_db(session, month, current_user.id)}
+0136: 
+0137: 
+0138: class DeleteMonthResponse(BaseModel):
+0139:     deleted: int
+0140: 
+0141: 
+0142: @router.delete("/month/{month}", response_model=DeleteMonthResponse)
+0143: @limiter.limit("10/minute")
+0144: def delete_month_records(
+0145:     request: Request,
+0146:     month: str = Depends(valid_month),
+0147:     session: Session = Depends(get_session),
+0148:     current_user: UserORM = Depends(get_current_user),
+0149: ):
+0150:     return {"deleted": storage.delete_month(session, month, current_user.id)}
+
+// ===== 文件：backend/app/routers/analysis.py =====
+0001: import asyncio
+0002: import hashlib
+0003: import json
+0004: import logging
+0005: import os
+0006: import re
+0007: from datetime import UTC, datetime, timedelta
+0008: 
+0009: from fastapi import APIRouter, Depends, HTTPException, Request
+0010: from fastapi.responses import StreamingResponse
+0011: from pydantic import BaseModel, Field, field_validator
+0012: from sqlalchemy import delete, func, select
+0013: from sqlalchemy.orm import Session
+0014: 
+0015: from app.db import get_session
+0016: from app.dependencies import get_current_user
+0017: from app.models.db_models import AiInsightCacheORM, UserORM
+0018: from app.rate_limit import limiter
+0019: from app.services import storage
+0020: from app.services.summary import ANALYSIS_EXCLUDED, compute_summary
+0021: 
+0022: # AI 缓存过期天数（0 表示永不过期）
+0023: _AI_CACHE_TTL_DAYS = int(os.getenv("AI_CACHE_TTL_DAYS", "30"))
+0024: 
+0025: logger = logging.getLogger(__name__)
+0026: 
+0027: # 默认用户背景。生产环境通过 AI_USER_CONTEXT 覆盖,适配不同身份
+0028: _DEFAULT_USER_CONTEXT = "个人用户,关注日常收支管理、预算控制和消费结构优化"
+0029: 
+0030: # AI 缓存防膨胀:超过上限时按 created_at 删除最老条目
+0031: # 200 条 ≈ 200 * (prompt + content) ≈ <5MB,本地 SQLite 完全够用
+0032: _AI_CACHE_MAX_ROWS = int(os.getenv("AI_CACHE_MAX_ROWS", "200"))
+0033: 
+0034: _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+0035: 
+0036: router = APIRouter()
+0037: 
+0038: # 模块级客户端缓存——复用连接池，避免每次请求重建
+0039: _ai_client = None
+0040: _ai_client_lock = asyncio.Lock()
+0041: 
+0042: 
+0043: async def _get_ai_client():
+0044:     global _ai_client
+0045:     if _ai_client is not None:
+0046:         return _ai_client
+0047: 
+0048:     async with _ai_client_lock:
+0049:         if _ai_client is not None:
+0050:             return _ai_client
+0051: 
+0052:         from openai import AsyncOpenAI
+0053: 
+0054:         api_key = (
+0055:             os.getenv("AI_API_KEY")
+0056:             or os.getenv("DEEPSEEK_API_KEY")
+0057:             or os.getenv("ALIYUN_API_KEY")
+0058:             or os.getenv("OPENAI_API_KEY")
+0059:         )
+0060:         if not api_key:
+0061:             raise HTTPException(status_code=503, detail="未配置 AI API Key，请在 .env 中设置 AI_API_KEY")
+0062: 
+0063:         import httpx as _httpx
+0064:         _ai_client = AsyncOpenAI(
+0065:             api_key=api_key,
+0066:             base_url=os.getenv("AI_BASE_URL", "https://api.deepseek.com/v1"),
+0067:             timeout=_httpx.Timeout(connect=5.0, read=120.0, write=30.0, pool=5.0),
+0068:         )
+0069:     return _ai_client
+0070: 
+0071: 
+0072: class AnalysisRequest(BaseModel):
+0073:     month: str
+0074:     budget: float | None = Field(default=None, ge=0, le=1_000_000)
+0075:     previous_month: str | None = None
+0076: 
+0077:     @field_validator("month", "previous_month", mode="before")
+0078:     @classmethod
+0079:     def _check_month(cls, v):
+0080:         if v is not None and not _MONTH_RE.match(str(v)):
+0081:             raise ValueError("月份格式应为 YYYY-MM")
+0082:         return v
+0083: 
+0084: 
+0085: def _enrich_for_prompt(records: list[dict]) -> dict:
+0086:     expenses = [r for r in records if r.get("income_or_expense") == "支出"]
+0087:     days = {str(r["transaction_time"])[:10] for r in expenses if r.get("transaction_time")}
+0088:     n_days = len(days) or 1
+0089:     total = sum(float(r.get("amount", 0)) for r in expenses)
+0090:     largest = max(expenses, key=lambda r: float(r.get("amount", 0)), default=None)
+0091:     return {
+0092:         "n_days": n_days,
+0093:         "daily_avg": round(total / n_days, 2),
+0094:         "largest": (
+0095:             {
+0096:                 "amount": round(float(largest.get("amount", 0)), 2),
+0097:                 "counterparty": largest.get("counterparty") or "",
+0098:                 "product": largest.get("product") or "",
+0099:             }
+0100:             if largest else None
+0101:         ),
+0102:     }
+0103: 
+0104: 
+0105: def _top_transactions_by_category(
+0106:     records: list[dict], top_categories: int = 5, per_category: int = 3
+0107: ) -> dict:
+0108:     by_cat: dict = {}
+0109:     for r in records:
+0110:         if r.get("income_or_expense") != "支出":
+0111:             continue
+0112:         cat = r.get("ai_category") or r.get("category") or "未分类"
+0113:         by_cat.setdefault(cat, []).append(r)
+0114:     sorted_cats = sorted(
+0115:         by_cat.items(),
+0116:         key=lambda kv: -sum(float(x.get("amount", 0)) for x in kv[1]),
+0117:     )[:top_categories]
+0118:     return {
+0119:         cat: [
+0120:             {
+0121:                 "amount": round(float(r.get("amount", 0)), 2),
+0122:                 "counterparty": r.get("counterparty") or "",
+0123:                 "product": r.get("product") or "",
+0124:             }
+0125:             for r in sorted(items, key=lambda x: -float(x.get("amount", 0)))[:per_category]
+0126:         ]
+0127:         for cat, items in sorted_cats
+0128:     }
+0129: 
+0130: 
+0131: def _filter_for_analysis(records: list[dict]) -> list[dict]:
+0132:     return [
+0133:         r for r in records
+0134:         if (r.get("ai_category") or r.get("category") or "") not in ANALYSIS_EXCLUDED
+0135:     ]
+0136: 
+0137: 
+0138: def _build_prompt(
+0139:     records: list[dict],
+0140:     budget: float | None,
+0141:     prev_records: list[dict] | None,
+0142: ) -> str:
+0143:     full_summary = compute_summary(records)
+0144:     analysis_records = _filter_for_analysis(records)
+0145:     summary = compute_summary(analysis_records)
+0146:     extra = _enrich_for_prompt(analysis_records)
+0147:     top_txns = _top_transactions_by_category(analysis_records)
+0148: 
+0149:     excluded_total = round(full_summary["total_expense"] - summary["total_expense"], 2)
+0150:     excluded_note = (
+0151:         f"（另有「亲情卡消费」「群收款」共 {excluded_total} 元已计入账单总额，但不在以下分析范围内）"
+0152:         if excluded_total > 0 else ""
+0153:     )
+0154: 
+0155:     user_ctx = os.getenv("AI_USER_CONTEXT", _DEFAULT_USER_CONTEXT).strip()
+0156:     lines = [
+0157:         "你是一个直接、有洞察的个人财务顾问。基于以下真实数据给出可执行建议。",
+0158:         "",
+0159:         "【用户背景】",
+0160:         f"- {user_ctx}",
+0161:         "",
+0162:         "【本月概况】",
+0163:         f"总收入 {full_summary['total_income']} 元，总支出 {full_summary['total_expense']} 元，净额 {full_summary['net']} 元",
+0164:         f"可分析支出 {summary['total_expense']} 元，覆盖 {extra['n_days']} 天，日均 {extra['daily_avg']} 元",
+0165:     ]
+0166:     if excluded_note:
+0167:         lines.append(excluded_note)
+0168: 
+0169:     if extra["largest"]:
+0170:         L = extra["largest"]
+0171:         desc = " - ".join(filter(None, [L["counterparty"], L["product"]])) or "无描述"
+0172:         lines.append(f"最大单笔支出：{L['amount']} 元（{desc}）")
+0173: 
+0174:     lines += ["", "【各类别支出（降序，已排除亲情卡/群收款）】"]
+0175:     denom = summary["total_expense"] or 1
+0176:     for cat, amt in summary["by_category"].items():
+0177:         pct = round(amt / denom * 100, 1)
+0178:         lines.append(f"- {cat}：{amt} 元（{pct}%）")
+0179: 
+0180:     lines += ["", "【Top 类别下的大额交易】"]
+0181:     for cat, items in top_txns.items():
+0182:         lines.append(f"- {cat}:")
+0183:         for it in items:
+0184:             desc = " - ".join(filter(None, [it["counterparty"], it["product"]])) or "无描述"
+0185:             lines.append(f"    · {it['amount']} 元 | {desc}")
+0186: 
+0187:     if budget:
+0188:         used_pct = round(full_summary["total_expense"] / budget * 100, 1) if budget > 0 else 0
+0189:         lines += ["", f"【预算】{budget} 元，已用 {used_pct}%（按账单总支出计）"]
+0190: 
+0191:     if prev_records:
+0192:         prev_all = compute_summary(prev_records)
+0193:         prev = compute_summary(_filter_for_analysis(prev_records))
+0194:         if prev["total_expense"] > 0:
+0195:             delta = (summary["total_expense"] - prev["total_expense"]) / prev["total_expense"] * 100
+0196:             sign = "+" if delta >= 0 else ""
+0197:             lines += ["", f"【环比（可分析支出）】上月 {prev['total_expense']} 元，本月 {sign}{delta:.1f}%"]
+0198:         if prev_all["total_expense"] > 0:
+0199:             delta_all = (full_summary["total_expense"] - prev_all["total_expense"]) / prev_all["total_expense"] * 100
+0200:             sign_all = "+" if delta_all >= 0 else ""
+0201:             lines.append(f"【环比（账单总支出）】上月 {prev_all['total_expense']} 元，本月 {sign_all}{delta_all:.1f}%")
+0202: 
+0203:     lines += [
+0204:         "",
+0205:         "---",
+0206:         "请输出 ≤3 条具体行动建议。每条要求：",
+0207:         "1) 指向具体类别或具体商家/商品；",
+0208:         "2) 给出可量化的削减金额或调整方向；",
+0209:         "3) 每条不超过 2 句话，不要客套，不要泛泛而谈。",
+0210:     ]
+0211:     return "\n".join(lines)
+0212: 
+0213: 
+0214: def _trim_ai_cache(session: Session, user_id: int) -> None:
+0215:     """当前用户 AI 缓存超出上限时，按 created_at 删除最老的条目。
+0216: 
+0217:     按用户计数，避免多用户场景下 A 的写入触发 B 的缓存被清理。
+0218:     出错只 log 不抛——清理失败不影响主流程。
+0219:     """
+0220:     try:
+0221:         total = session.execute(
+0222:             select(func.count(AiInsightCacheORM.cache_key))
+0223:             .where(AiInsightCacheORM.user_id == user_id)
+0224:         ).scalar_one()
+0225:         if total <= _AI_CACHE_MAX_ROWS:
+0226:             return
+0227:         excess = total - _AI_CACHE_MAX_ROWS
+0228:         # 子查询直接删除，不用先 SELECT 再 DELETE
+0229:         oldest_subq = (
+0230:             select(AiInsightCacheORM.cache_key)
+0231:             .where(AiInsightCacheORM.user_id == user_id)
+0232:             .order_by(AiInsightCacheORM.created_at.asc())
+0233:             .limit(excess)
+0234:             .scalar_subquery()
+0235:         )
+0236:         session.execute(
+0237:             delete(AiInsightCacheORM).where(AiInsightCacheORM.cache_key.in_(oldest_subq))
+0238:         )
+0239:         session.commit()
+0240:     except Exception:
+0241:         logger.exception("AI 缓存清理失败 user_id=%d", user_id)
+0242:         session.rollback()
+0243: 
+0244: 
+0245: def _data_cache_key(
+0246:     model: str,
+0247:     month: str,
+0248:     budget: float | None,
+0249:     previous_month: str | None,
+0250:     user_ctx: str,
+0251:     user_id: int,
+0252: ) -> str:
+0253:     payload = json.dumps(
+0254:         {
+0255:             "model": model,
+0256:             "user_ctx": user_ctx,
+0257:             "month": month,
+0258:             "budget": budget,
+0259:             "previous_month": previous_month,
+0260:             "user_id": user_id,
+0261:         },
+0262:         sort_keys=True,
+0263:         ensure_ascii=False,
+0264:     )
+0265:     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+0266: 
+0267: 
+0268: @router.post("/ai-insights")
+0269: @limiter.limit("10/minute")
+0270: async def ai_insights(
+0271:     request: Request,
+0272:     req: AnalysisRequest,
+0273:     session: Session = Depends(get_session),
+0274:     current_user: UserORM = Depends(get_current_user),
+0275: ):
+0276:     model_name = os.getenv("AI_MODEL", "deepseek-chat")
+0277:     user_ctx = os.getenv("AI_USER_CONTEXT", _DEFAULT_USER_CONTEXT).strip()
+0278:     key = _data_cache_key(model_name, req.month, req.budget, req.previous_month, user_ctx, current_user.id)
+0279: 
+0280:     # 命中缓存（需检查 TTL）
+0281:     cached = session.get(AiInsightCacheORM, key)
+0282:     if cached is not None and _AI_CACHE_TTL_DAYS > 0:
+0283:         age = datetime.now(UTC) - cached.created_at.replace(tzinfo=UTC)
+0284:         if age > timedelta(days=_AI_CACHE_TTL_DAYS):
+0285:             session.delete(cached)
+0286:             session.commit()
+0287:             cached = None
+0288:     if cached is not None:
+0289:         async def cached_stream():
+0290:             yield f"data: {json.dumps({'delta': cached.content, 'cached': True}, ensure_ascii=False)}\n\n"
+0291:             yield "data: {\"done\": true}\n\n"
+0292:         return StreamingResponse(
+0293:             cached_stream(),
+0294:             media_type="text/event-stream",
+0295:             headers={
+0296:                 "Cache-Control": "no-cache",
+0297:                 "X-Accel-Buffering": "no",
+0298:                 "Connection": "keep-alive",
+0299:             },
+0300:         )
+0301: 
+0302:     records = storage.query_by_month(session, req.month, current_user.id)
+0303:     if not records:
+0304:         raise HTTPException(status_code=404, detail=f"月份 {req.month} 无账单数据")
+0305: 
+0306:     prev_records = storage.query_by_month(session, req.previous_month, current_user.id) if req.previous_month else None
+0307: 
+0308:     prompt = _build_prompt(records, req.budget, prev_records)
+0309:     client = await _get_ai_client()
+0310:     from openai import APIConnectionError, APIStatusError, APITimeoutError
+0311: 
+0312:     async def event_stream():
+0313:         collected: list[str] = []
+0314:         completed = False
+0315:         try:
+0316:             stream = await client.chat.completions.create(
+0317:                 model=model_name,
+0318:                 messages=[{"role": "user", "content": prompt}],
+0319:                 stream=True,
+0320:             )
+0321:             async for chunk in stream:
+0322:                 delta = chunk.choices[0].delta.content if chunk.choices else None
+0323:                 if delta:
+0324:                     collected.append(delta)
+0325:                     yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
+0326:             yield "data: {\"done\": true}\n\n"
+0327:             completed = True
+0328:         except APITimeoutError:
+0329:             logger.warning("AI 模型响应超时")
+0330:             yield f"data: {json.dumps({'error': 'AI 模型响应超时，请稍后重试'}, ensure_ascii=False)}\n\n"
+0331:         except APIConnectionError:
+0332:             logger.warning("无法连接 AI 服务", exc_info=True)
+0333:             yield f"data: {json.dumps({'error': '无法连接 AI 服务'}, ensure_ascii=False)}\n\n"
+0334:         except APIStatusError as e:
+0335:             logger.warning("AI 服务返回错误 status=%s msg=%s", e.status_code, e.message)
+0336:             yield f"data: {json.dumps({'error': f'AI 服务错误 {e.status_code}'}, ensure_ascii=False)}\n\n"
+0337:         except Exception:
+0338:             logger.exception("AI 调用未知异常")
+0339:             yield f"data: {json.dumps({'error': 'AI 调用失败'}, ensure_ascii=False)}\n\n"
+0340:         finally:
+0341:             if completed and collected:
+0342:                 content = "".join(collected).strip()
+0343:                 if content:
+0344:                     try:
+0345:                         session.merge(AiInsightCacheORM(
+0346:                             cache_key=key, model=model_name, content=content,
+0347:                             month=req.month, user_id=current_user.id,
+0348:                         ))
+0349:                         session.commit()
+0350:                         _trim_ai_cache(session, current_user.id)
+0351:                     except Exception:
+0352:                         logger.exception("AI 洞察缓存写入失败 key=%s", key[:8])
+0353:                         session.rollback()
+0354: 
+0355:     return StreamingResponse(
+0356:         event_stream(),
+0357:         media_type="text/event-stream",
+0358:         headers={
+0359:             "Cache-Control": "no-cache",
+0360:             "X-Accel-Buffering": "no",
+0361:             "Connection": "keep-alive",
+0362:         },
+0363:     )
+
+// ===== 文件：backend/app/services/storage.py =====
+0001: """账单持久化的 CRUD。
+0002: 
+0003: 设计:
+0004: - 入库时按 order_id 去重(原始账单提供);为空时用 (time+amount+counterparty) 兜底
+0005: - 月份字符串 YYYY-MM 是冗余索引列,查询时直接过滤,不走函数计算
+0006: - 时间一律存 datetime,JSON 出口才转 ISO 字符串
+0007: - 所有接口接受 user_id 参数,保证多用户数据隔离
+0008: """
+0009: from __future__ import annotations
+0010: 
+0011: from collections.abc import Iterable
+0012: from datetime import datetime
+0013: 
+0014: from sqlalchemy import case, delete, func, select
+0015: from sqlalchemy.exc import IntegrityError
+0016: from sqlalchemy.orm import Session
+0017: 
+0018: from app.models.db_models import AiInsightCacheORM, BillRecordORM
+0019: 
+0020: 
+0021: def _parse_time(value) -> datetime | None:
+0022:     if value is None:
+0023:         return None
+0024:     if isinstance(value, datetime):
+0025:         return value
+0026:     s = str(value).strip()
+0027:     if not s:
+0028:         return None
+0029:     s = s.replace("/", "-")
+0030:     try:
+0031:         return datetime.fromisoformat(s)
+0032:     except ValueError:
+0033:         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+0034:             try:
+0035:                 return datetime.strptime(s, fmt)
+0036:             except ValueError:
+0037:                 continue
+0038:         return None
+0039: 
+0040: 
+0041: def _fingerprint(rec: dict, ts: datetime) -> tuple:
+0042:     """order_id 为空时的兜底唯一键。"""
+0043:     return (
+0044:         ts.isoformat(),
+0045:         round(float(rec.get("amount") or 0), 2),
+0046:         (rec.get("counterparty") or "").strip(),
+0047:         (rec.get("product") or "").strip(),
+0048:     )
+0049: 
+0050: 
+0051: def import_records(session: Session, records: Iterable[dict], user_id: int) -> dict:
+0052:     """把解析出的记录写库,返回 {inserted, skipped, months}。"""
+0053:     records = list(records)
+0054:     if not records:
+0055:         return {"inserted": 0, "skipped": 0, "months": []}
+0056: 
+0057:     prepared: list[tuple[datetime, str | None, dict]] = []
+0058:     skipped = 0
+0059:     batch_oids: set[str] = set()
+0060:     batch_months: set[str] = set()
+0061:     for r in records:
+0062:         ts = _parse_time(r.get("transaction_time"))
+0063:         if ts is None:
+0064:             skipped += 1
+0065:             continue
+0066:         oid_raw = r.get("order_id")
+0067:         oid = str(oid_raw).strip() if oid_raw not in (None, "") else None
+0068:         if oid:
+0069:             batch_oids.add(oid)
+0070:         batch_months.add(ts.strftime("%Y-%m"))
+0071:         prepared.append((ts, oid, r))
+0072: 
+0073:     existing_order_ids: set[str] = set()
+0074:     if batch_oids:
+0075:         batch_oid_list = list(batch_oids)
+0076:         for i in range(0, len(batch_oid_list), 500):
+0077:             chunk = batch_oid_list[i : i + 500]
+0078:             existing_order_ids.update(
+0079:                 oid for (oid,) in session.execute(
+0080:                     select(BillRecordORM.order_id).where(
+0081:                         BillRecordORM.order_id.in_(chunk),
+0082:                         BillRecordORM.user_id == user_id,
+0083:                     )
+0084:                 ).all()
+0085:             )
+0086: 
+0087:     existing_fps: set[tuple] = set()
+0088:     if batch_months:
+0089:         for ts, amt, cp, prod in session.execute(
+0090:             select(
+0091:                 BillRecordORM.transaction_time,
+0092:                 BillRecordORM.amount,
+0093:                 BillRecordORM.counterparty,
+0094:                 BillRecordORM.product,
+0095:             ).where(
+0096:                 BillRecordORM.order_id.is_(None),
+0097:                 BillRecordORM.month.in_(batch_months),
+0098:                 BillRecordORM.user_id == user_id,
+0099:             )
+0100:         ).all():
+0101:             if ts:
+0102:                 existing_fps.add(
+0103:                     (ts.isoformat(), round(float(amt or 0), 2), (cp or ""), (prod or ""))
+0104:                 )
+0105: 
+0106:     pending: list[dict] = []
+0107:     batch_seen_oids: set[str] = set()
+0108:     batch_seen_fps: set[tuple] = set()
+0109: 
+0110:     for ts, oid, r in prepared:
+0111:         if oid:
+0112:             if oid in existing_order_ids or oid in batch_seen_oids:
+0113:                 skipped += 1
+0114:                 continue
+0115:             batch_seen_oids.add(oid)
+0116:         else:
+0117:             fp = _fingerprint(r, ts)
+0118:             if fp in existing_fps or fp in batch_seen_fps:
+0119:                 skipped += 1
+0120:                 continue
+0121:             batch_seen_fps.add(fp)
+0122: 
+0123:         pending.append({
+0124:             "user_id": user_id,
+0125:             "transaction_time": ts,
+0126:             "month": ts.strftime("%Y-%m"),
+0127:             "income_or_expense": str(r.get("income_or_expense") or "不计收支"),
+0128:             "amount": float(r.get("amount") or 0),
+0129:             "category": r.get("category"),
+0130:             "counterparty": r.get("counterparty"),
+0131:             "product": r.get("product"),
+0132:             "payment_method": r.get("payment_method"),
+0133:             "status": r.get("status"),
+0134:             "order_id": oid,
+0135:             "merchant_order_id": r.get("merchant_order_id"),
+0136:             "note": r.get("note"),
+0137:             "ai_category": r.get("ai_category"),
+0138:         })
+0139: 
+0140:     inserted = 0
+0141:     touched_months: set[str] = set()
+0142:     if pending:
+0143:         try:
+0144:             session.add_all(BillRecordORM(**d) for d in pending)
+0145:             session.commit()
+0146:             inserted = len(pending)
+0147:             touched_months = {d["month"] for d in pending}
+0148:         except IntegrityError:
+0149:             session.rollback()
+0150:             for d in pending:
+0151:                 try:
+0152:                     with session.begin_nested():
+0153:                         session.add(BillRecordORM(**d))
+0154:                     inserted += 1
+0155:                     touched_months.add(d["month"])
+0156:                 except IntegrityError:
+0157:                     skipped += 1
+0158:             if inserted:
+0159:                 session.commit()
+0160: 
+0161:     if inserted:
+0162:         _invalidate_ai_cache(session, touched_months, user_id)
+0163:     return {"inserted": inserted, "skipped": skipped, "months": sorted(touched_months)}
+0164: 
+0165: 
+0166: def list_months(session: Session, user_id: int) -> list[dict]:
+0167:     """列出该用户有数据的月份及条数,按月份倒序。"""
+0168:     rows = session.execute(
+0169:         select(BillRecordORM.month, func.count(BillRecordORM.id))
+0170:         .where(BillRecordORM.user_id == user_id)
+0171:         .group_by(BillRecordORM.month)
+0172:         .order_by(BillRecordORM.month.desc())
+0173:     ).all()
+0174:     return [{"month": m, "count": c} for m, c in rows]
+0175: 
+0176: 
+0177: def query_by_month(
+0178:     session: Session,
+0179:     month: str,
+0180:     user_id: int,
+0181:     limit: int | None = None,
+0182:     offset: int = 0,
+0183: ) -> list[dict]:
+0184:     stmt = (
+0185:         select(BillRecordORM)
+0186:         .where(BillRecordORM.month == month, BillRecordORM.user_id == user_id)
+0187:         .order_by(BillRecordORM.transaction_time.asc())
+0188:     )
+0189:     if limit is not None:
+0190:         stmt = stmt.offset(offset).limit(limit)
+0191:     rows = session.execute(stmt).scalars().all()
+0192:     return [r.to_dict() for r in rows]
+0193: 
+0194: 
+0195: def count_by_month(session: Session, month: str, user_id: int) -> int:
+0196:     return session.execute(
+0197:         select(func.count(BillRecordORM.id)).where(
+0198:             BillRecordORM.month == month,
+0199:             BillRecordORM.user_id == user_id,
+0200:         )
+0201:     ).scalar_one()
+0202: 
+0203: 
+0204: def delete_month(session: Session, month: str, user_id: int) -> int:
+0205:     result = session.execute(
+0206:         delete(BillRecordORM).where(
+0207:             BillRecordORM.month == month,
+0208:             BillRecordORM.user_id == user_id,
+0209:         )
+0210:     )
+0211:     _invalidate_ai_cache(session, {month}, user_id)
+0212:     session.commit()
+0213:     return result.rowcount or 0
+0214: 
+0215: 
+0216: def compute_summary_db(session: Session, month: str, user_id: int) -> dict:
+0217:     """SQL-level aggregation — avoids loading all records into Python."""
+0218:     agg = session.execute(
+0219:         select(
+0220:             func.count(BillRecordORM.id).label("record_count"),
+0221:             func.coalesce(
+0222:                 func.sum(
+0223:                     case((BillRecordORM.income_or_expense == "支出", BillRecordORM.amount), else_=0.0)
+0224:                 ),
+0225:                 0.0,
+0226:             ).label("total_expense"),
+0227:             func.coalesce(
+0228:                 func.sum(
+0229:                     case((BillRecordORM.income_or_expense == "收入", BillRecordORM.amount), else_=0.0)
+0230:                 ),
+0231:                 0.0,
+0232:             ).label("total_income"),
+0233:             func.min(BillRecordORM.transaction_time).label("date_start"),
+0234:             func.max(BillRecordORM.transaction_time).label("date_end"),
+0235:         ).where(BillRecordORM.month == month, BillRecordORM.user_id == user_id)
+0236:     ).one()
+0237: 
+0238:     cat_col = func.coalesce(
+0239:         func.nullif(BillRecordORM.ai_category, ""),
+0240:         func.nullif(BillRecordORM.category, ""),
+0241:         "未分类",
+0242:     )
+0243:     cat_rows = session.execute(
+0244:         select(cat_col.label("cat"), func.sum(BillRecordORM.amount).label("total"))
+0245:         .where(
+0246:             BillRecordORM.month == month,
+0247:             BillRecordORM.income_or_expense == "支出",
+0248:             BillRecordORM.user_id == user_id,
+0249:         )
+0250:         .group_by(cat_col)
+0251:         .order_by(func.sum(BillRecordORM.amount).desc())
+0252:     ).all()
+0253: 
+0254:     expense = round(float(agg.total_expense), 2)
+0255:     income = round(float(agg.total_income), 2)
+0256:     by_category = {cat: round(float(total), 2) for cat, total in cat_rows}
+0257: 
+0258:     return {
+0259:         "total_expense": expense,
+0260:         "total_income": income,
+0261:         "net": round(income - expense, 2),
+0262:         "by_category": by_category,
+0263:         "record_count": agg.record_count,
+0264:         "date_range_start": agg.date_start.isoformat()[:10] if agg.date_start else None,
+0265:         "date_range_end": agg.date_end.isoformat()[:10] if agg.date_end else None,
+0266:     }
+0267: 
+0268: 
+0269: def _invalidate_ai_cache(session: Session, months: set[str], user_id: int) -> None:
+0270:     """删除指定用户、指定月份的 AI 洞察缓存。"""
+0271:     if not months:
+0272:         return
+0273:     session.execute(
+0274:         delete(AiInsightCacheORM).where(
+0275:             AiInsightCacheORM.month.in_(months),
+0276:             AiInsightCacheORM.user_id == user_id,
+0277:         )
+0278:     )
+
+// ===== 文件：backend/app/services/csv_parser.py =====
+0001: import io
+0002: from typing import Any
+0003: 
+0004: import pandas as pd
+0005: 
+0006: from app.services._parser_utils import clean_nan, infer_category, rename_columns, strip_string_columns, validate_and_parse_amount
+0007: 
+0008: 
+0009: def _find_header_row(content: str) -> int:
+0010:     for i, line in enumerate(content.splitlines()):
+0011:         if "交易时间" in line or "Transaction Time" in line:
+0012:             return i
+0013:     raise ValueError("找不到支付宝CSV表头行，请确认文件格式正确")
+0014: 
+0015: 
+0016: def parse_alipay_csv(file_bytes: bytes) -> list[dict[str, Any]]:
+0017:     # 支付宝导出文件编码为 GBK；UTF-8 作为备选；两者都失败则拒绝
+0018:     try:
+0019:         content = file_bytes.decode("gbk")
+0020:     except UnicodeDecodeError:
+0021:         try:
+0022:             content = file_bytes.decode("utf-8")
+0023:         except UnicodeDecodeError as exc:
+0024:             raise ValueError(
+0025:                 "文件编码无法识别（既非 GBK 也非 UTF-8），请在 Excel 中另存为 UTF-8 CSV 后重试"
+0026:             ) from exc
+0027: 
+0028:     header_row = _find_header_row(content)
+0029:     csv_body = "\n".join(content.splitlines()[header_row:])
+0030: 
+0031:     df = pd.read_csv(io.StringIO(csv_body), dtype=str)
+0032:     df.columns = [c.strip() for c in df.columns]
+0033: 
+0034:     # 删除支付宝表头末尾逗号造成的空列（Unnamed: N）
+0035:     df = df.loc[:, ~df.columns.str.startswith("Unnamed")]
+0036:     df.dropna(how="all", inplace=True)
+0037:     # 过滤掉末尾的汇总/说明行（"---" 分隔线）
+0038:     df = df[~df.iloc[:, 0].astype(str).str.startswith("-", na=True)]
+0039: 
+0040:     column_map = {
+0041:         "交易时间": "transaction_time",
+0042:         "交易分类": "category",
+0043:         "交易对方": "counterparty",
+0044:         "对方账号": "counterparty_account",
+0045:         "商品说明": "product",
+0046:         "收/支": "income_or_expense",
+0047:         "金额": "amount",
+0048:         "收/付款方式": "payment_method",
+0049:         "交易状态": "status",
+0050:         "交易订单号": "order_id",
+0051:         "商家订单号": "merchant_order_id",
+0052:         "备注": "note",
+0053:     }
+0054:     rename_columns(df, column_map)
+0055: 
+0056:     # 清理订单号末尾的制表符（支付宝故意加 \t 防止 Excel 把长数字识别为科学计数法）
+0057:     for col in ("order_id", "merchant_order_id"):
+0058:         if col in df.columns:
+0059:             df[col] = df[col].astype(str).str.rstrip("\t").str.strip()
+0060: 
+0061:     strip_string_columns(df)
+0062: 
+0063:     if "amount" in df.columns:
+0064:         validate_and_parse_amount(df)
+0065: 
+0066:     df = clean_nan(df)
+0067:     records = df.to_dict(orient="records")
+0068: 
+0069:     for r in records:
+0070:         cat = r.get("category")
+0071:         # 亲情卡：支付宝把它归到"亲友代付"，实际是自己的消费
+0072:         if cat == "亲友代付" and "亲情卡" in (r.get("product") or ""):
+0073:             r["category"] = "亲情卡消费"
+0074:         # category 为 null 时用关键字兜底推断
+0075:         elif cat is None:
+0076:             inferred = infer_category(r.get("counterparty"), r.get("product"))
+0077:             if inferred:
+0078:                 r["category"] = inferred
+0079: 
+0080:     return records
+
+// ===== 文件：backend/app/services/wechat_parser.py =====
+0001: import io
+0002: from typing import Any
+0003: 
+0004: import pandas as pd
+0005: 
+0006: from app.services._parser_utils import clean_nan, infer_category, rename_columns, strip_string_columns, validate_and_parse_amount
+0007: 
+0008: 
+0009: def _find_header_row(df_raw: pd.DataFrame) -> int:
+0010:     """微信账单前 16 行是元信息，表头行从含"交易时间"的行开始。"""
+0011:     for i in range(len(df_raw)):
+0012:         if any("交易时间" in str(c) for c in df_raw.iloc[i].astype(str).values):
+0013:             return i
+0014:     raise ValueError("找不到微信账单表头行，请确认文件格式正确")
+0015: 
+0016: 
+0017: def parse_wechat_excel(file_bytes: bytes) -> list[dict[str, Any]]:
+0018:     buf = io.BytesIO(file_bytes)
+0019:     df_raw = pd.read_excel(buf, header=None, dtype=str)
+0020:     header_row = _find_header_row(df_raw)
+0021: 
+0022:     buf.seek(0)
+0023:     df = pd.read_excel(buf, header=header_row, dtype=str)
+0024:     df.columns = [str(c).strip() for c in df.columns]
+0025:     df.dropna(how="all", inplace=True)
+0026: 
+0027:     column_map = {
+0028:         "交易时间": "transaction_time",
+0029:         "交易类型": "category",
+0030:         "交易对方": "counterparty",
+0031:         "商品": "product",
+0032:         "收/支": "income_or_expense",
+0033:         "金额(元)": "amount",
+0034:         "支付方式": "payment_method",
+0035:         "当前状态": "status",
+0036:         "交易单号": "order_id",
+0037:         "商户单号": "merchant_order_id",
+0038:         "备注": "note",
+0039:     }
+0040:     rename_columns(df, column_map)
+0041:     strip_string_columns(df)
+0042: 
+0043:     if "amount" in df.columns:
+0044:         # 微信金额偶尔带 "¥" 前缀或千分位逗号，去除所有非数值字符后再校验
+0045:         df["amount"] = df["amount"].astype(str).str.replace(r"[^\d.-]", "", regex=True)
+0046:         validate_and_parse_amount(df)
+0047: 
+0048:     # 中性交易（充值/提现/转账等）记为 "/"，统一为"不计收支"
+0049:     if "income_or_expense" in df.columns:
+0050:         df["income_or_expense"] = df["income_or_expense"].replace({"/": "不计收支"})
+0051: 
+0052:     df = clean_nan(df, extra={pd.NA: None, "NaT": None, "/": None})
+0053: 
+0054:     records = df.to_dict(orient="records")
+0055: 
+0056:     # 微信"商户消费"是宽泛兜底分类，用关键字细分；其他 category 为 null 的也尝试推断
+0057:     for r in records:
+0058:         cat = r.get("category")
+0059:         if cat == "商户消费" or cat is None:
+0060:             inferred = infer_category(r.get("counterparty"), r.get("product"))
+0061:             if inferred:
+0062:                 r["category"] = inferred
+0063: 
+0064:     return records
+
+// ===== 文件：backend/app/services/summary.py =====
+0001: """账单聚合的统一计算。
+0002: 
+0003: 唯一权威来源:前端、AI prompt 都走这里,避免逻辑漂移。
+0004: - 默认包含全部记录(展示用)
+0005: - exclude_categories 用于 AI 分析时排除「亲情卡/群收款」等噪声类别
+0006: """
+0007: from __future__ import annotations
+0008: 
+0009: from collections.abc import Iterable
+0010: 
+0011: # AI 分析时排除的类别(展示层不排除)
+0012: ANALYSIS_EXCLUDED: frozenset[str] = frozenset({"亲情卡消费", "群收款"})
+0013: 
+0014: 
+0015: def _cat(r: dict) -> str:
+0016:     return r.get("category") or r.get("ai_category") or "未分类"
+0017: 
+0018: 
+0019: def compute_summary(
+0020:     records: Iterable[dict],
+0021:     exclude_categories: frozenset[str] | set[str] | None = None,
+0022: ) -> dict:
+0023:     excluded = exclude_categories or frozenset()
+0024:     expense = 0.0
+0025:     income = 0.0
+0026:     by_category: dict[str, float] = {}
+0027:     dates: list[str] = []
+0028:     record_count = 0
+0029: 
+0030:     for r in records:
+0031:         record_count += 1  # 展示层总数，不受 exclude_categories 影响
+0032:         amt = float(r.get("amount") or 0)
+0033:         kind = r.get("income_or_expense")
+0034:         cat = _cat(r)
+0035:         if kind == "支出":
+0036:             if cat in excluded:
+0037:                 continue
+0038:             expense += amt
+0039:             by_category[cat] = by_category.get(cat, 0.0) + amt
+0040:         elif kind == "收入":
+0041:             income += amt
+0042:         ts = r.get("transaction_time")
+0043:         if ts:
+0044:             dates.append(str(ts)[:10])
+0045: 
+0046:     dates.sort()
+0047:     by_category_sorted = {
+0048:         k: round(v, 2)
+0049:         for k, v in sorted(by_category.items(), key=lambda kv: -kv[1])
+0050:     }
+0051: 
+0052:     return {
+0053:         "total_expense": round(expense, 2),
+0054:         "total_income": round(income, 2),
+0055:         "net": round(income - expense, 2),
+0056:         "by_category": by_category_sorted,
+0057:         "record_count": record_count,
+0058:         "date_range_start": dates[0] if dates else None,
+0059:         "date_range_end": dates[-1] if dates else None,
+0060:     }
+
+// ===== 文件：backend/app/models/db_models.py =====
+0001: """ORM 模型。单表存所有账单记录,带月份/订单号索引方便按月查 + 去重。"""
+0002: from __future__ import annotations
+0003: 
+0004: from datetime import UTC, datetime
+0005: 
+0006: from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, text
+0007: from sqlalchemy.orm import Mapped, mapped_column
+0008: 
+0009: 
+0010: def _utcnow() -> datetime:
+0011:     return datetime.now(UTC)
+0012: 
+0013: 
+0014: from app.db import Base  # noqa: E402
+0015: 
+0016: 
+0017: class UserORM(Base):
+0018:     __tablename__ = "users"
+0019: 
+0020:     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+0021:     username: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+0022:     hashed_password: Mapped[str] = mapped_column(String(128), nullable=False)
+0023:     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+0024: 
+0025: 
+0026: class BillRecordORM(Base):
+0027:     __tablename__ = "bill_records"
+0028: 
+0029:     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+0030:     user_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+0031: 
+0032:     # 真实交易时间
+0033:     transaction_time: Mapped[datetime] = mapped_column(DateTime, index=True)
+0034:     # 冗余存月份字符串 (YYYY-MM),按月查询走索引,不用每次 strftime
+0035:     month: Mapped[str] = mapped_column(String(7), index=True)
+0036: 
+0037:     income_or_expense: Mapped[str] = mapped_column(String(8))
+0038:     amount: Mapped[float] = mapped_column(Float)
+0039: 
+0040:     category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+0041:     counterparty: Mapped[str | None] = mapped_column(String(255), nullable=True)
+0042:     product: Mapped[str | None] = mapped_column(String(512), nullable=True)
+0043:     payment_method: Mapped[str | None] = mapped_column(String(64), nullable=True)
+0044:     status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+0045:     # 主去重键。原始账单里通常非空,空值用 (time+amount+counterparty) 兜底去重
+0046:     order_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+0047:     merchant_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+0048:     note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+0049:     ai_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+0050: 
+0051:     __table_args__ = (
+0052:         # order_id 非空时唯一,空值不参与约束(部分索引,SQLite 支持 WHERE 子句)
+0053:         Index(
+0054:             "ix_bill_order_id_unique",
+0055:             "order_id",
+0056:             unique=True,
+0057:             sqlite_where=text("order_id IS NOT NULL"),
+0058:         ),
+0059:         # 多用户下按月查询的主力索引：WHERE user_id=? AND month=?
+0060:         Index("ix_bill_user_month", "user_id", "month"),
+0061:     )
+0062: 
+0063:     def to_dict(self) -> dict:
+0064:         return {
+0065:             "transaction_time": (
+0066:                 self.transaction_time.isoformat() if self.transaction_time else None
+0067:             ),
+0068:             "income_or_expense": self.income_or_expense,
+0069:             "amount": self.amount,
+0070:             "category": self.category,
+0071:             "counterparty": self.counterparty,
+0072:             "product": self.product,
+0073:             "payment_method": self.payment_method,
+0074:             "status": self.status,
+0075:             "order_id": self.order_id,
+0076:             "merchant_order_id": self.merchant_order_id,
+0077:             "note": self.note,
+0078:             "ai_category": self.ai_category,
+0079:         }
+0080: 
+0081: 
+0082: class AiInsightCacheORM(Base):
+0083:     """AI 洞察结果缓存。key 由数据层 SHA-256 决定（model/user_ctx/records/budget/prev_month/user_id）。"""
+0084:     __tablename__ = "ai_insight_cache"
+0085: 
+0086:     cache_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+0087:     model: Mapped[str] = mapped_column(String(64))
+0088:     content: Mapped[str] = mapped_column(Text)
+0089:     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+0090:     month: Mapped[str | None] = mapped_column(String(7), nullable=True, index=True)
+0091:     user_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+
+// ===== 文件：backend/app/models/bill.py =====
+0001: from datetime import datetime
+0002: 
+0003: from pydantic import BaseModel
+0004: 
+0005: 
+0006: class BillRecord(BaseModel):
+0007:     transaction_time: datetime
+0008:     income_or_expense: str  # 收入 / 支出 / 不计收支
+0009:     amount: float
+0010:     # 以下字段在原始账单里都可能缺失(空商品说明、空备注、亲情卡缺商家等)
+0011:     category: str | None = None
+0012:     counterparty: str | None = None
+0013:     product: str | None = None
+0014:     payment_method: str | None = None
+0015:     status: str | None = None
+0016:     order_id: str | None = None
+0017:     merchant_order_id: str | None = None
+0018:     note: str | None = None
+0019:     ai_category: str | None = None
+0020: 
+0021: 
+0022: class BillSummary(BaseModel):
+0023:     total_income: float
+0024:     total_expense: float
+0025:     net: float
+0026:     record_count: int
+0027:     by_category: dict[str, float]
+0028:     date_range_start: str | None = None
+0029:     date_range_end: str | None = None
+
+// ===== 文件：backend/app/db.py =====
+0001: """SQLite + SQLAlchemy 持久化基础设施。
+0002: 
+0003: 数据库文件默认放在 backend/data/finance.db,可通过 DATABASE_URL 环境变量覆盖。
+0004: 进程内单 engine,多 session 短事务。
+0005: """
+0006: from __future__ import annotations
+0007: 
+0008: import os
+0009: from pathlib import Path
+0010: 
+0011: from sqlalchemy import create_engine, event
+0012: from sqlalchemy.orm import DeclarativeBase, sessionmaker
+0013: 
+0014: _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+0015: _DATA_DIR.mkdir(exist_ok=True)
+0016: _DEFAULT_DB = _DATA_DIR / "finance.db"
+0017: 
+0018: DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{_DEFAULT_DB.as_posix()}")
+0019: 
+0020: # check_same_thread=False: FastAPI 在不同线程间复用 session,SQLite 默认不允许
+0021: _connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+0022: 
+0023: engine = create_engine(DATABASE_URL, connect_args=_connect_args, future=True)
+0024: 
+0025: if DATABASE_URL.startswith("sqlite"):
+0026:     @event.listens_for(engine, "connect")
+0027:     def _set_wal(dbapi_conn, _):
+0028:         dbapi_conn.execute("PRAGMA journal_mode=WAL")
+0029:         dbapi_conn.execute("PRAGMA synchronous=NORMAL")
+0030: 
+0031: SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+0032: 
+0033: 
+0034: class Base(DeclarativeBase):
+0035:     pass
+0036: 
+0037: 
+0038: def get_session():
+0039:     """FastAPI Depends 用。每请求一个 session,结束自动关闭。"""
+0040:     session = SessionLocal()
+0041:     try:
+0042:         yield session
+0043:     finally:
+0044:         session.close()
+0045: 
+0046: 
+0047: def init_db() -> None:
+0048:     """启动时建表/跑迁移。
+0049: 
+0050:     有 alembic.ini（生产/开发）→ alembic upgrade head，支持字段演进。
+0051:     无 alembic.ini（单测 in-memory SQLite）→ create_all 直接建表。
+0052:     """
+0053:     from app.models import db_models  # noqa: F401
+0054: 
+0055:     alembic_ini = Path(__file__).resolve().parent.parent / "alembic.ini"
+0056:     if alembic_ini.exists():
+0057:         try:
+0058:             from alembic import command
+0059:             from alembic.config import Config
+0060: 
+0061:             cfg = Config(str(alembic_ini))
+0062:             command.upgrade(cfg, "head")
+0063:             return
+0064:         except Exception:
+0065:             import logging
+0066:             logging.getLogger(__name__).warning(
+0067:                 "Alembic migration failed, falling back to create_all", exc_info=True
+0068:             )
+0069: 
+0070:     Base.metadata.create_all(engine)
+
+// ===== 文件：backend/app/dependencies.py =====
+0001: import os
+0002: 
+0003: from fastapi import Depends, HTTPException, status
+0004: from fastapi.security import OAuth2PasswordBearer
+0005: from jose import JWTError, jwt
+0006: from sqlalchemy.orm import Session
+0007: 
+0008: from app.db import get_session
+0009: from app.models.db_models import UserORM
+0010: 
+0011: SECRET_KEY = os.getenv("SECRET_KEY", "CHANGE_ME_IN_PRODUCTION_USE_RANDOM_32_CHARS")
+0012: ALGORITHM = "HS256"
+0013: 
+0014: oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
+0015: 
+0016: 
+0017: def get_current_user(
+0018:     token: str = Depends(oauth2_scheme),
+0019:     session: Session = Depends(get_session),
+0020: ) -> UserORM:
+0021:     exc = HTTPException(
+0022:         status_code=status.HTTP_401_UNAUTHORIZED,
+0023:         detail="认证失败，请重新登录",
+0024:         headers={"WWW-Authenticate": "Bearer"},
+0025:     )
+0026:     try:
+0027:         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+0028:         user_id_str: str | None = payload.get("sub")
+0029:         if not user_id_str:
+0030:             raise exc
+0031:     except JWTError:
+0032:         raise exc
+0033: 
+0034:     user = session.get(UserORM, int(user_id_str))
+0035:     if user is None:
+0036:         raise exc
+0037:     return user

@@ -114,11 +114,11 @@ class TestAmountValidation:
         with pytest.raises(ValueError, match="金额"):
             parse_alipay_csv(csv)
 
-    def test_empty_amount_becomes_zero(self):
-        # 偶有"不计收支"行金额为空
+    def test_empty_amount_row_is_dropped(self):
+        # 金额为空的行应被丢弃（不应填0产生噪声数据）
         csv = _csv(["2026-05-20 18:30:00,,美团,,不计收支,,余额,成功,ORDER001,,"])
         records = parse_alipay_csv(csv)
-        assert float(records[0]["amount"]) == 0.0
+        assert records == []
 
 
 # ── 分类修正 ──────────────────────────────────────────────────────────────────

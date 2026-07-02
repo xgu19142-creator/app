@@ -1,18 +1,52 @@
 import { BillRecord, BillSummary } from "@/types/bill";
 
 const BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? "";
-
-// 普通请求 15s 超时兜底；调用方同时传 AbortSignal 时两者并联（先触发者生效）
 const FETCH_TIMEOUT_MS = 15_000;
+
+// ── Auth token helpers ────────────────────────────────────────────────────────
+
+const TOKEN_KEY = "auth_token";
+const USERNAME_KEY = "auth_username";
+
+export function getAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function getAuthUsername(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(USERNAME_KEY);
+}
+
+export function setAuthToken(token: string, username: string): void {
+  localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(USERNAME_KEY, username);
+}
+
+export function clearAuthToken(): void {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USERNAME_KEY);
+}
+
+// ── Core request ──────────────────────────────────────────────────────────────
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-  // 若调用方也有 signal，监听其 abort 事件并转发给 ctrl
   init?.signal?.addEventListener("abort", () => ctrl.abort(init.signal?.reason), { once: true });
 
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    ...(init?.headers as Record<string, string>),
+  };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
   try {
-    const res = await fetch(`${BASE_URL}${path}`, { ...init, signal: ctrl.signal });
+    const res = await fetch(`${BASE_URL}${path}`, { ...init, headers, signal: ctrl.signal });
+    if (res.status === 401) {
+      clearAuthToken();
+      throw new Error("UNAUTHORIZED");
+    }
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }));
       throw new Error(err.detail ?? "请求失败");
@@ -21,6 +55,49 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+// ── Auth ──────────────────────────────────────────────────────────────────────
+
+interface AuthResponse {
+  access_token: string;
+  token_type: string;
+  username: string;
+}
+
+export async function login(username: string, password: string): Promise<void> {
+  const form = new URLSearchParams();
+  form.set("username", username);
+  form.set("password", password);
+  const res = await fetch(`${BASE_URL}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail ?? "登录失败");
+  }
+  const data: AuthResponse = await res.json();
+  setAuthToken(data.access_token, data.username);
+}
+
+export async function register(username: string, password: string): Promise<void> {
+  const res = await fetch(`${BASE_URL}/api/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail ?? "注册失败");
+  }
+  const data: AuthResponse = await res.json();
+  setAuthToken(data.access_token, data.username);
+}
+
+export function logout(): void {
+  clearAuthToken();
 }
 
 // ── Health ──────────────────────────────────────────────────────────────────
@@ -38,7 +115,6 @@ export async function parseBill(file: File): Promise<{ records: BillRecord[] }> 
 }
 
 export interface ImportResult {
-  records: BillRecord[];
   inserted: number;
   skipped: number;
   months: string[];
@@ -94,22 +170,26 @@ export interface AiStreamHandlers {
 }
 
 export async function streamAiInsights(
-  records: BillRecord[],
+  month: string,
   handlers: AiStreamHandlers,
   budget?: number,
-  previousMonthRecords?: BillRecord[]
+  previousMonth?: string,
 ): Promise<void> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
   const res = await fetch(`${BASE_URL}/api/analysis/ai-insights`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      records,
-      budget,
-      previous_month_records: previousMonthRecords,
-    }),
+    headers,
+    body: JSON.stringify({ month, budget, previous_month: previousMonth }),
     signal: handlers.signal,
   });
 
+  if (res.status === 401) {
+    clearAuthToken();
+    throw new Error("UNAUTHORIZED");
+  }
   if (!res.ok || !res.body) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail ?? "AI 请求失败");
@@ -119,7 +199,6 @@ export async function streamAiInsights(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  // SSE 解析:逐行读,空行分隔事件,只关心 data: 行
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -139,7 +218,7 @@ export async function streamAiInsights(
         else if (obj.error) handlers.onError?.(obj.error);
         else if (obj.done) handlers.onDone?.();
       } catch {
-        // 单个事件 JSON 解析失败就跳过,不打断整个流
+        // 单个事件 JSON 解析失败就跳过
       }
     }
   }

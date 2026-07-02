@@ -1,0 +1,94 @@
+# ============================================================
+# Finance Analyzer — 前端部署
+# 使用前替换所有 <YOUR_*> 占位符
+# ============================================================
+
+# ── Deployment ──────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: finance-frontend
+  labels:
+    app: finance-frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: finance-frontend
+  template:
+    metadata:
+      labels:
+        app: finance-frontend
+    spec:
+      containers:
+        - name: frontend
+          # 运行 .\build-push.ps1 后替换为实际镜像地址
+          image: docker.io/xiaoxin21/finance-frontend:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 3000
+          env:
+            - name: PORT
+              value: "3000"
+            # BACKEND_URL 在构建期由 build-push.ps1 通过 --build-arg 烘入 Next.js standalone
+            # 运行时此变量不影响 rewrite 行为，仅供记录
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "50m"
+            limits:
+              memory: "256Mi"
+              cpu: "300m"
+          readinessProbe:
+            httpGet:
+              path: /api/ping
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/ping
+              port: 3000
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+
+---
+# ── Service（集群内访问）────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: finance-frontend
+spec:
+  selector:
+    app: finance-frontend
+  ports:
+    - port: 3000
+      targetPort: 3000
+
+---
+# ── Ingress（公网 HTTPS，Sealos 自动签证书）────────────────
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: finance-frontend
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+spec:
+  rules:
+    - host: xiaoxin199.cloud.sealos.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: finance-frontend
+                port:
+                  number: 3000
+  tls:
+    - hosts:
+        - xiaoxin199.cloud.sealos.io
+      secretName: finance-frontend-tls

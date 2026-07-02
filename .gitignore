@@ -23,10 +23,16 @@ Thumbs.db
 
 # 用户数据 / 临时上传
 uploads/
+bills/
 *.csv
+*.xlsx
+*.xls
 
 # SQLite 持久化数据
 backend/data/
+
+# 含真实密钥的 Sealos Secret（只提交 .example 模板）
+sealos/secret.yaml
 
 # 日志
 *.log

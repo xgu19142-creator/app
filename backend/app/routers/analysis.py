@@ -25,7 +25,7 @@ _AI_CACHE_TTL_DAYS = int(os.getenv("AI_CACHE_TTL_DAYS", "30"))
 logger = logging.getLogger(__name__)
 
 # 默认用户背景。生产环境通过 AI_USER_CONTEXT 覆盖,适配不同身份
-_DEFAULT_USER_CONTEXT = "中国大学生,主要收入是父母生活费 + 偶尔兼职"
+_DEFAULT_USER_CONTEXT = "个人用户,关注日常收支管理、预算控制和消费结构优化"
 
 # AI 缓存防膨胀:超过上限时按 created_at 删除最老条目
 # 200 条 ≈ 200 * (prompt + content) ≈ <5MB,本地 SQLite 完全够用
@@ -109,7 +109,7 @@ def _top_transactions_by_category(
     for r in records:
         if r.get("income_or_expense") != "支出":
             continue
-        cat = r.get("category") or r.get("ai_category") or "未分类"
+        cat = r.get("ai_category") or r.get("category") or "未分类"
         by_cat.setdefault(cat, []).append(r)
     sorted_cats = sorted(
         by_cat.items(),
@@ -131,7 +131,7 @@ def _top_transactions_by_category(
 def _filter_for_analysis(records: list[dict]) -> list[dict]:
     return [
         r for r in records
-        if (r.get("category") or r.get("ai_category") or "") not in ANALYSIS_EXCLUDED
+        if (r.get("ai_category") or r.get("category") or "") not in ANALYSIS_EXCLUDED
     ]
 
 

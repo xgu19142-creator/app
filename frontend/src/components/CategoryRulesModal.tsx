@@ -59,7 +59,7 @@ export default function CategoryRulesModal({ open, onClose, onRulesChange }: Pro
     a.href = url;
     a.download = "category_rules.json";
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function importRules(e: React.ChangeEvent<HTMLInputElement>) {

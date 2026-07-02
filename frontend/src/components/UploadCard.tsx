@@ -6,11 +6,12 @@ import { importBill, type ImportResult } from "@/lib/api";
 
 interface Props {
   onImported: (result: ImportResult) => void;
+  onUnauthorized?: () => void;
 }
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 与后端 bills.py 同步
 
-export default function UploadCard({ onImported }: Props) {
+export default function UploadCard({ onImported, onUnauthorized }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -32,6 +33,10 @@ export default function UploadCard({ onImported }: Props) {
       setLastStats({ inserted: result.inserted, skipped: result.skipped });
       onImported(result);
     } catch (e: unknown) {
+      if (e instanceof Error && e.message === "UNAUTHORIZED") {
+        onUnauthorized?.();
+        return;
+      }
       setFileName(null);
       setError(e instanceof Error ? e.message : "上传失败");
     } finally {

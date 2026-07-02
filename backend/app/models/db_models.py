@@ -3,22 +3,31 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import DateTime, Float, Index, String, Text, text
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 
 def _utcnow() -> datetime:
-    # Python 3.12+ deprecate 了 datetime.utcnow,改用 timezone-aware now()
     return datetime.now(UTC)
 
 
 from app.db import Base  # noqa: E402
 
 
+class UserORM(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    hashed_password: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
 class BillRecordORM(Base):
     __tablename__ = "bill_records"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True, index=True)
 
     # 真实交易时间
     transaction_time: Mapped[datetime] = mapped_column(DateTime, index=True)
@@ -47,6 +56,8 @@ class BillRecordORM(Base):
             unique=True,
             sqlite_where=text("order_id IS NOT NULL"),
         ),
+        # 多用户下按月查询的主力索引：WHERE user_id=? AND month=?
+        Index("ix_bill_user_month", "user_id", "month"),
     )
 
     def to_dict(self) -> dict:
@@ -69,10 +80,12 @@ class BillRecordORM(Base):
 
 
 class AiInsightCacheORM(Base):
-    """AI 洞察结果缓存。key 由数据层 SHA-256 决定（model/user_ctx/records/budget/prev_month）。"""
+    """AI 洞察结果缓存。key 由数据层 SHA-256 决定（model/user_ctx/records/budget/prev_month/user_id）。"""
     __tablename__ = "ai_insight_cache"
 
     cache_key: Mapped[str] = mapped_column(String(64), primary_key=True)
     model: Mapped[str] = mapped_column(String(64))
     content: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    month: Mapped[str | None] = mapped_column(String(7), nullable=True, index=True)
+    user_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True, index=True)

@@ -4,28 +4,18 @@
 - 入库时按 order_id 去重(原始账单提供);为空时用 (time+amount+counterparty) 兜底
 - 月份字符串 YYYY-MM 是冗余索引列,查询时直接过滤,不走函数计算
 - 时间一律存 datetime,JSON 出口才转 ISO 字符串
+- 所有接口接受 user_id 参数,保证多用户数据隔离
 """
 from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import datetime
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.db_models import BillRecordORM
-
-# 单进程内的月份列表缓存。写操作（import/delete）递增版本号令缓存失效。
-# 多进程部署下各进程有独立缓存，版本号不同步，但 list_months 只读且最终一致，可接受。
-_months_cache: list[dict] | None = None
-_months_write_version: int = 0
-_months_cached_version: int = -1
-
-
-def _invalidate_months_cache() -> None:
-    global _months_write_version
-    _months_write_version += 1
+from app.models.db_models import AiInsightCacheORM, BillRecordORM
 
 
 def _parse_time(value) -> datetime | None:
@@ -36,12 +26,10 @@ def _parse_time(value) -> datetime | None:
     s = str(value).strip()
     if not s:
         return None
-    # 支付宝/微信导出格式 YYYY-MM-DD HH:MM:SS,直接 fromisoformat 兼容
     s = s.replace("/", "-")
     try:
         return datetime.fromisoformat(s)
     except ValueError:
-        # 尝试常见非标准格式
         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
             try:
                 return datetime.strptime(s, fmt)
@@ -60,19 +48,12 @@ def _fingerprint(rec: dict, ts: datetime) -> tuple:
     )
 
 
-def import_records(session: Session, records: Iterable[dict]) -> dict:
-    """把解析出的记录写库,返回 {inserted, skipped, months}。
-
-    去重策略:
-    - 有 order_id:只查"本批 order_id"是否已存在(IN 查询,不扫全表)
-    - 无 order_id:用 (time+amount+counterparty+product) 兜底,且只查本批涉及的月份
-    - 并发兜底:每行单独 INSERT,捕获 IntegrityError(命中部分唯一索引)
-    """
+def import_records(session: Session, records: Iterable[dict], user_id: int) -> dict:
+    """把解析出的记录写库,返回 {inserted, skipped, months}。"""
     records = list(records)
     if not records:
         return {"inserted": 0, "skipped": 0, "months": []}
 
-    # 先一遍预处理:解析时间、归一化 oid、收集本批涉及的 oid 集合和月份集合
     prepared: list[tuple[datetime, str | None, dict]] = []
     skipped = 0
     batch_oids: set[str] = set()
@@ -89,20 +70,20 @@ def import_records(session: Session, records: Iterable[dict]) -> dict:
         batch_months.add(ts.strftime("%Y-%m"))
         prepared.append((ts, oid, r))
 
-    # 只查"本批 order_id"在库中已有的子集(IN 查询走索引,不扫全表)
     existing_order_ids: set[str] = set()
     if batch_oids:
-        # SQLite 单次 IN 上限默认 999,分块查
         batch_oid_list = list(batch_oids)
         for i in range(0, len(batch_oid_list), 500):
             chunk = batch_oid_list[i : i + 500]
             existing_order_ids.update(
                 oid for (oid,) in session.execute(
-                    select(BillRecordORM.order_id).where(BillRecordORM.order_id.in_(chunk))
+                    select(BillRecordORM.order_id).where(
+                        BillRecordORM.order_id.in_(chunk),
+                        BillRecordORM.user_id == user_id,
+                    )
                 ).all()
             )
 
-    # 无 order_id 的指纹兜底:只在本批涉及的月份内查(走 month 索引)
     existing_fps: set[tuple] = set()
     if batch_months:
         for ts, amt, cp, prod in session.execute(
@@ -114,6 +95,7 @@ def import_records(session: Session, records: Iterable[dict]) -> dict:
             ).where(
                 BillRecordORM.order_id.is_(None),
                 BillRecordORM.month.in_(batch_months),
+                BillRecordORM.user_id == user_id,
             )
         ).all():
             if ts:
@@ -121,8 +103,6 @@ def import_records(session: Session, records: Iterable[dict]) -> dict:
                     (ts.isoformat(), round(float(amt or 0), 2), (cp or ""), (prod or ""))
                 )
 
-    # 先在内存里过滤,build 所有待插入的 row dict;批量 INSERT
-    # 5000 条规模下,从「单行 flush × 5000」降到「一次 add_all + commit」
     pending: list[dict] = []
     batch_seen_oids: set[str] = set()
     batch_seen_fps: set[tuple] = set()
@@ -141,6 +121,7 @@ def import_records(session: Session, records: Iterable[dict]) -> dict:
             batch_seen_fps.add(fp)
 
         pending.append({
+            "user_id": user_id,
             "transaction_time": ts,
             "month": ts.strftime("%Y-%m"),
             "income_or_expense": str(r.get("income_or_expense") or "不计收支"),
@@ -165,8 +146,6 @@ def import_records(session: Session, records: Iterable[dict]) -> dict:
             inserted = len(pending)
             touched_months = {d["month"] for d in pending}
         except IntegrityError:
-            # 并发场景:另一请求抢先写入了同 oid。回退到逐行 savepoint 兜底
-            # 用 begin_nested() 创建 SAVEPOINT，失败只回滚当前行，已插入的不受影响
             session.rollback()
             for d in pending:
                 try:
@@ -180,34 +159,31 @@ def import_records(session: Session, records: Iterable[dict]) -> dict:
                 session.commit()
 
     if inserted:
-        _invalidate_months_cache()
+        _invalidate_ai_cache(session, touched_months, user_id)
     return {"inserted": inserted, "skipped": skipped, "months": sorted(touched_months)}
 
 
-def list_months(session: Session) -> list[dict]:
-    """列出所有有数据的月份及条数,按月份倒序。结果缓存于内存,写操作后自动失效。"""
-    global _months_cache, _months_cached_version
-    if _months_cache is not None and _months_cached_version == _months_write_version:
-        return _months_cache
+def list_months(session: Session, user_id: int) -> list[dict]:
+    """列出该用户有数据的月份及条数,按月份倒序。"""
     rows = session.execute(
         select(BillRecordORM.month, func.count(BillRecordORM.id))
+        .where(BillRecordORM.user_id == user_id)
         .group_by(BillRecordORM.month)
         .order_by(BillRecordORM.month.desc())
     ).all()
-    _months_cache = [{"month": m, "count": c} for m, c in rows]
-    _months_cached_version = _months_write_version
-    return _months_cache
+    return [{"month": m, "count": c} for m, c in rows]
 
 
 def query_by_month(
     session: Session,
     month: str,
+    user_id: int,
     limit: int | None = None,
     offset: int = 0,
 ) -> list[dict]:
     stmt = (
         select(BillRecordORM)
-        .where(BillRecordORM.month == month)
+        .where(BillRecordORM.month == month, BillRecordORM.user_id == user_id)
         .order_by(BillRecordORM.transaction_time.asc())
     )
     if limit is not None:
@@ -216,14 +192,87 @@ def query_by_month(
     return [r.to_dict() for r in rows]
 
 
-def count_by_month(session: Session, month: str) -> int:
+def count_by_month(session: Session, month: str, user_id: int) -> int:
     return session.execute(
-        select(func.count(BillRecordORM.id)).where(BillRecordORM.month == month)
+        select(func.count(BillRecordORM.id)).where(
+            BillRecordORM.month == month,
+            BillRecordORM.user_id == user_id,
+        )
     ).scalar_one()
 
 
-def delete_month(session: Session, month: str) -> int:
-    result = session.execute(delete(BillRecordORM).where(BillRecordORM.month == month))
+def delete_month(session: Session, month: str, user_id: int) -> int:
+    result = session.execute(
+        delete(BillRecordORM).where(
+            BillRecordORM.month == month,
+            BillRecordORM.user_id == user_id,
+        )
+    )
+    _invalidate_ai_cache(session, {month}, user_id)
     session.commit()
-    _invalidate_months_cache()
     return result.rowcount or 0
+
+
+def compute_summary_db(session: Session, month: str, user_id: int) -> dict:
+    """SQL-level aggregation — avoids loading all records into Python."""
+    agg = session.execute(
+        select(
+            func.count(BillRecordORM.id).label("record_count"),
+            func.coalesce(
+                func.sum(
+                    case((BillRecordORM.income_or_expense == "支出", BillRecordORM.amount), else_=0.0)
+                ),
+                0.0,
+            ).label("total_expense"),
+            func.coalesce(
+                func.sum(
+                    case((BillRecordORM.income_or_expense == "收入", BillRecordORM.amount), else_=0.0)
+                ),
+                0.0,
+            ).label("total_income"),
+            func.min(BillRecordORM.transaction_time).label("date_start"),
+            func.max(BillRecordORM.transaction_time).label("date_end"),
+        ).where(BillRecordORM.month == month, BillRecordORM.user_id == user_id)
+    ).one()
+
+    cat_col = func.coalesce(
+        func.nullif(BillRecordORM.ai_category, ""),
+        func.nullif(BillRecordORM.category, ""),
+        "未分类",
+    )
+    cat_rows = session.execute(
+        select(cat_col.label("cat"), func.sum(BillRecordORM.amount).label("total"))
+        .where(
+            BillRecordORM.month == month,
+            BillRecordORM.income_or_expense == "支出",
+            BillRecordORM.user_id == user_id,
+        )
+        .group_by(cat_col)
+        .order_by(func.sum(BillRecordORM.amount).desc())
+    ).all()
+
+    expense = round(float(agg.total_expense), 2)
+    income = round(float(agg.total_income), 2)
+    by_category = {cat: round(float(total), 2) for cat, total in cat_rows}
+
+    return {
+        "total_expense": expense,
+        "total_income": income,
+        "net": round(income - expense, 2),
+        "by_category": by_category,
+        "record_count": agg.record_count,
+        "date_range_start": agg.date_start.isoformat()[:10] if agg.date_start else None,
+        "date_range_end": agg.date_end.isoformat()[:10] if agg.date_end else None,
+    }
+
+
+def _invalidate_ai_cache(session: Session, months: set[str], user_id: int) -> None:
+    """删除指定用户、指定月份的 AI 洞察缓存。"""
+    if not months:
+        return
+    session.execute(
+        delete(AiInsightCacheORM).where(
+            AiInsightCacheORM.month.in_(months),
+            AiInsightCacheORM.user_id == user_id,
+        )
+    )
